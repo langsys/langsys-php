@@ -71,6 +71,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   likewise; a plural still selects by the number. A call that is not a key hit formats
   numbers for the locale as before. `Interpolator::interpolate()` takes the same
   behaviour as a fourth argument, `$plainNumbers`.
+- **The text after a `<plaintext>` start tag comes back as written, and none of it is
+  read as markup.** A browser reads everything after the tag as text, to the end of the
+  page, in the page and inside an svg `<foreignObject>`, `<desc>` or `<title>` or a MathML
+  text element. On libxml2 before 2.14 a sentence written after an end tag in that text
+  registered as a second phrase, changing the block's id, and the page path translated
+  it. On every libxml2 the output wrote end tags after the text (`</plaintext>`, and
+  `</body></html>` and a newline on a page), which a browser shows as text. The text
+  after the tag is now kept out of libxml2 and written back byte for byte, whatever its
+  length, and nothing follows it. A translation that moves the element before the
+  line's words has it written after them. A `<plaintext>` inside a `<select>` or a
+  `<noscript>`, where a browser does not end the page, is read as before.
+- **UPGRADING.md names the form 1.x received for a plural Langsys generated.** Without
+  ICU support the API flattens a plural to the form its language uses for a handful of
+  things (`other` in English and Spanish, `many` in Russian, `few` in Arabic), and a
+  select to its `other` branch. The guide said every plural came back as its `other`
+  branch.
 
 ## [2.2.2] - 2026-11-09
 
@@ -734,6 +750,7 @@ First tagged release.
   pollutes the catalog shared with every other Langsys SDK. Use `$params`
   instead. This cannot be detected at runtime; see README.
 
+[Unreleased]: https://github.com/langsys/langsys-php/compare/v2.2.2...HEAD
 [2.2.2]: https://github.com/langsys/langsys-php/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/langsys/langsys-php/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/langsys/langsys-php/compare/v2.1.0...v2.2.0
