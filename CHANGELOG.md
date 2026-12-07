@@ -73,8 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grouping, while Laravel, Rails, gettext, i18next and vue-i18n print it as is. A key hit
   now prints `© 2026` in every locale, its translation too, and `#` and `{n, number}`
   likewise; a plural still selects by the number. A count passed as text (`'1234'`) is
-  printed as written, and what a translation quotes with ICU's apostrophe (`'#'`, `'{'`)
-  stays text. A call that is not a key hit formats numbers for the locale as before.
+  printed as written, and where ext-intl formats the phrase, what a translation quotes
+  with ICU's apostrophe (`'#'`, `'{'`) stays text. A call that is not a key hit formats
+  numbers for the locale as before.
   `Interpolator::interpolate()` takes the same behaviour as a fourth argument,
   `$plainNumbers`.
 - **The text after a `<plaintext>` start tag comes back as written, and none of it is

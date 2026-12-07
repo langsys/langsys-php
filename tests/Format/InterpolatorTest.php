@@ -1477,6 +1477,21 @@ class InterpolatorTest extends TestCase
             'a doubled apostrophe inside a quote, then text' => ["{n, plural, other {'{''x # y' #}}", ['n' => 1234], "{'x # y 1234", "{'x # y 1,234"],
             'a pattern ICU does not parse' => ['{n, plural, one {# item} other {# items}', ['n' => 1234], '{n, plural, one {# item} other {# items}', '{n, plural, one {# item} other {# items}'],
             'a typed argument that is no number' => ["{n, plural, other {# and {k, spellout}}}", ['n' => 1234, 'k' => 12], '1234 and twelve', '1,234 and twelve'],
+            'an apostrophe in a choice is text' => ["{n, choice, 0#it's none|1#one}, {m, number} items", ['n' => 0, 'm' => 1234], "it's none, 1234 items", "it's none, 1,234 items"],
+            'a quoted argument after a choice' => ["{n, choice, 0#it's none|1#one} '}{m, number}'", ['n' => 0, 'm' => 1234], "it's none }{m, number}", "it's none }{m, number}"],
+            'a number inside a choice' => ['{n, choice, 0#none|1#{m, number} of them}', ['n' => 1, 'm' => 1234], '1234 of them', '1,234 of them'],
+            'a quoted bar in a choice' => ["{n, choice, 0#a'|'{m, number}|1#one}", ['n' => 0, 'm' => 1234], 'a|1234', 'a|1,234'],
+            'a # in a choice is text' => ['{n, choice, 0#no # here {m, number}|1#one}', ['n' => 0, 'm' => 1234], 'no # here 1234', 'no # here 1,234'],
+            'a plural inside a choice' => ['{n, choice, 0#none|1<{k, plural, other {# a|b}}}', ['n' => 2, 'k' => 1234], '1234 a|b', '1,234 a|b'],
+            'an apostrophe before a bar outside a choice quotes nothing' => ["{k, plural, other {# '|{m, number}' x}}", ['k' => 1234, 'm' => 5678], "1234 '|5678' x", "1,234 '|5,678' x"],
+            'a direction mark before an offset' => ["{n, plural,\u{200F}offset:1 =1 {just you} other {you and # others}}", ['n' => 1235], 'you and 1234 others', 'you and 1,234 others'],
+            'a direction mark inside an offset' => ["{n, plural, offset: \u{200E}1 other {# x}}", ['n' => 1235], '1234 x', '1,234 x'],
+            'an offset with a plus sign' => ['{n, plural, offset:+1 other {# x}}', ['n' => 1235], '1234 x', '1,234 x'],
+            'an offset below zero' => ['{n, plural, offset:-1 other {# x}}', ['n' => 1235], '1236 x', '1,236 x'],
+            'an offset that starts at its point' => ['{n, plural, offset:.5 other {# x}}', ['n' => 1235], '1234.5 x', '1,234.5 x'],
+            'an offset with an exponent' => ['{n, plural, offset:1e1 other {# x}}', ['n' => 1235], '1225 x', '1,225 x'],
+            'an offset with a fraction' => ['{n, plural, offset:2.5 other {# x}}', ['n' => 1235], '1232.5 x', '1,232.5 x'],
+            'thirty selects deep' => ['{n, number} {m, plural, other {# ' . str_repeat('{g, select, other {', 30) . 'x' . str_repeat('}}', 30) . '}}', ['n' => 1234, 'm' => 5678, 'g' => 'a'], '1234 5678 x', '1,234 5,678 x'],
             'a styled number keeps its style' => ["{n, plural, other {# of {m, number, integer} and {p, number, percent}}}", ['n' => 1234, 'm' => 5678, 'p' => 0.5], '1234 of 5,678 and 50%', '1,234 of 5,678 and 50%'],
             'a skeleton holding a quote' => ["{n, plural, other {# at {m, number,#,##0 'units {'}}}", ['n' => 1234, 'm' => 5678], '1234 at 5,678 units {', '1,234 at 5,678 units {'],
         ];
@@ -1491,6 +1506,37 @@ class InterpolatorTest extends TestCase
         $this->assertSame('1234 items', $this->interpolator->interpolate('{count, plural, one {# item} other {# items}}', ['count' => '1234'], 'en-us', true));
         $this->assertSame('1 item', $this->interpolator->interpolate('{count, plural, one {# item} other {# items}}', ['count' => '1'], 'en-us', true));
         $this->assertSame('12345 pts', $this->interpolator->interpolate('{n, number} pts', ['n' => '12345'], 'en-us', true));
+        $this->assertSame('1234  items', $this->interpolator->interpolate('{count, plural, one {# item} other {# items}}', ['count' => '1234 '], 'en-us', true), 'a space after it is written too, on every PHP');
+    }
+
+    /**
+     * Past the depth the pattern walk follows, a phrase is left to intl whole:
+     * it renders as it does without plain numbers, and nothing is lost.
+     */
+    public function testPlainNumbersLeaveAPhraseNestedBeyondTheWalkToIntl(): void
+    {
+        $this->requireIntl();
+
+        $pattern = '{n, number} ' . str_repeat('{g, select, other {', 600) . 'x' . str_repeat('}}', 600);
+        $params = ['n' => 1234, 'g' => 'a'];
+
+        $this->assertSame('1,234 x', $this->interpolator->interpolate($pattern, $params, 'en-us'), 'the control');
+        $this->assertSame('1,234 x', $this->interpolator->interpolate($pattern, $params, 'en-us', true));
+    }
+
+    /**
+     * A number a phrase prints many times is one argument to intl, whose
+     * lookup slows with every argument it is given.
+     */
+    public function testPlainNumbersGiveANumberPrintedManyTimesOneArgument(): void
+    {
+        $method = new \ReflectionMethod(Interpolator::class, 'plainNumberPattern');
+        $method->setAccessible(true);
+        $plain = [];
+        $pattern = $method->invokeArgs($this->interpolator, ['{n, plural, other {# # {n, number} {m, number}}}', ['n' => 1234, 'm' => 5678], 'p_', &$plain]);
+
+        $this->assertSame('{n, plural, other {{p_0} {p_0} {p_0} {p_1}}}', $pattern);
+        $this->assertSame(['p_0' => '1234', 'p_1' => '5678'], $plain);
     }
 
     public function testPlainNumbersSubtractAnOffsetFromACountGivenAsText(): void
@@ -1498,6 +1544,7 @@ class InterpolatorTest extends TestCase
         $this->requireIntl();
 
         $this->assertSame('1233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us', true));
+        $this->assertSame('1233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234 '], 'en-us', true), 'with a space after it');
         $this->assertSame('1,233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us'), 'the control');
         $this->assertSame('0 items', $this->interpolator->interpolate('{count, plural, other {# items}}', ['count' => 'many'], 'en-us', true), 'text that is no number is intl\'s to print');
     }

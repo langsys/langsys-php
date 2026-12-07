@@ -71,6 +71,19 @@ class Interpolator
     const MAX_ICU_DEPTH = 24;
 
     /**
+     * How deep plainNumberPattern() follows a pattern's nesting before it
+     * leaves the pattern as written. No phrase a person wrote comes near it.
+     */
+    const MAX_PLAIN_DEPTH = 500;
+
+    /**
+     * One character of the white space ICU allows in a pattern's syntax, read
+     * by its bytes: PCRE's own, U+0085, the two direction marks and the line
+     * and paragraph separators.
+     */
+    const ICU_SPACE = '(?:\s|\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9])';
+
+    /**
      * @var LoggerInterface|null
      */
     protected $logger;
@@ -382,7 +395,7 @@ class Interpolator
     {
         $found = [];
         $i = 0;
-        $out = $this->plainNumberMessage($text, $i, $params, $prefix, $found, null, 0, 0);
+        $out = $this->plainNumberMessage($text, $i, $params, $prefix, $found, null, 0, 0, false);
 
         if ($out === null) {
             return $text;
@@ -397,9 +410,9 @@ class Interpolator
      * One message of plainNumberPattern(): the whole pattern, or a branch of a
      * plural or select, read from $i to the brace that closes the branch.
      *
-     * An apostrophe opens quoted text only before a brace, or before `#` in a
-     * plural's branch; anywhere else it is an apostrophe. Two together are one
-     * apostrophe, inside a quote too.
+     * An apostrophe opens quoted text only before a brace, before `#` in a
+     * plural's branch, or before `|` in a choice's; anywhere else it is an
+     * apostrophe. Two together are one apostrophe, inside a quote too.
      *
      * @param string $text
      * @param int $i Where to read from; left on the closing brace, or at the end
@@ -409,11 +422,12 @@ class Interpolator
      * @param string|null $plural The plural argument a `#` here stands for
      * @param int|float $offset That plural's offset
      * @param int $depth
+     * @param bool $choice Whether this is the style of a choice, read to its end
      * @return string|null Null when ICU would not parse it
      */
-    protected function plainNumberMessage($text, &$i, array $params, $prefix, array &$plain, $plural, $offset, $depth)
+    protected function plainNumberMessage($text, &$i, array $params, $prefix, array &$plain, $plural, $offset, $depth, $choice)
     {
-        if ($depth > self::MAX_ICU_DEPTH) {
+        if ($depth > self::MAX_PLAIN_DEPTH) {
             return null;
         }
 
@@ -432,7 +446,7 @@ class Interpolator
                     continue;
                 }
 
-                if ($next !== '{' && $next !== '}' && !($next === '#' && $plural !== null)) {
+                if ($next !== '{' && $next !== '}' && !($next === '#' && $plural !== null) && !($next === '|' && $choice)) {
                     $out .= $char;
                     $i++;
                     continue;
@@ -466,7 +480,7 @@ class Interpolator
             if ($char === '#' && $plural !== null) {
                 $value = array_key_exists($plural, $params) ? $this->toIcuValue($params[$plural]) : null;
                 $out .= $this->isPlainNumber($value)
-                    ? $this->plainArgument($offset ? $value - $offset : $value, $prefix, $plain)
+                    ? $this->plainArgument($offset ? $this->trimNumber($value) - $offset : $value, $prefix, $plain)
                     : $char;
                 $i++;
                 continue;
@@ -541,6 +555,21 @@ class Interpolator
 
         $k = $typeEnd + 1;
 
+        if ($type === 'choice') {
+            // A choice's style is messages between bars, each after its number
+            // and `#`, `<` or `≤`: read as one message, in which a bar is
+            // what an apostrophe may quote and `#` is text.
+            $choices = $this->plainNumberMessage($text, $k, $params, $prefix, $plain, null, 0, $depth + 1, true);
+
+            if ($choices === null) {
+                return null;
+            }
+
+            $i = $k + 1;
+
+            return substr($text, $start, $typeEnd + 1 - $start) . $choices . '}';
+        }
+
         if ($type !== 'plural' && $type !== 'selectordinal' && $type !== 'select') {
             // A style, as `{n, number, integer}` has: an apostrophe quotes
             // whatever follows it, and the argument ends at its own brace.
@@ -577,7 +606,7 @@ class Interpolator
         }
 
         $plural = $type === 'select' ? null : $name;
-        $offset = $plural !== null && preg_match('/\G\s*offset:\s*(\d+(?:\.\d+)?)/', $text, $match, 0, $k) ? $match[1] + 0 : 0;
+        $offset = $plural !== null && preg_match('/\G' . self::ICU_SPACE . '*offset:' . self::ICU_SPACE . '*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/', $text, $match, 0, $k) ? $match[1] + 0 : 0;
         $out = substr($text, $start, $k - $start);
 
         while (true) {
@@ -596,7 +625,7 @@ class Interpolator
             }
 
             $k++;
-            $branch = $this->plainNumberMessage($text, $k, $params, $prefix, $plain, $plural, $offset, $depth + 1);
+            $branch = $this->plainNumberMessage($text, $k, $params, $prefix, $plain, $plural, $offset, $depth + 1, false);
 
             if ($branch === null) {
                 return null;
@@ -616,7 +645,19 @@ class Interpolator
      */
     protected function isPlainNumber($value)
     {
-        return is_int($value) || is_float($value) || (is_string($value) && is_numeric($value));
+        return is_int($value) || is_float($value) || (is_string($value) && is_numeric($this->trimNumber($value)));
+    }
+
+    /**
+     * Text without the white space after it, which PHP 8 lets a number end in
+     * and PHP 7.4 does not: both read the same text as the same number.
+     *
+     * @param mixed $value
+     * @return mixed
+     */
+    protected function trimNumber($value)
+    {
+        return is_string($value) ? rtrim($value, " \t\n\r\v\f") : $value;
     }
 
     /**
@@ -628,13 +669,11 @@ class Interpolator
      */
     protected function trimIcuSpace($text)
     {
-        $space = '(?:\s|\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9])+';
-
-        return preg_replace('/^' . $space . '|' . $space . '$/', '', $text);
+        return preg_replace('/^' . self::ICU_SPACE . '+|' . self::ICU_SPACE . '+$/', '', $text);
     }
 
     /**
-     * A new argument holding a number as plain digits.
+     * The argument holding a number as plain digits, a new one the first time.
      *
      * @param int|float|string $value
      * @param string $prefix
@@ -643,8 +682,15 @@ class Interpolator
      */
     protected function plainArgument($value, $prefix, array &$plain)
     {
-        $name = $prefix . count($plain);
-        $plain[$name] = (string) $value;
+        // One argument for each number, however often it is printed: intl
+        // finds an argument more slowly the more of them it is given.
+        $digits = (string) $value;
+        $name = array_search($digits, $plain, true);
+
+        if ($name === false) {
+            $name = $prefix . count($plain);
+            $plain[$name] = $digits;
+        }
 
         return '{' . $name . '}';
     }
