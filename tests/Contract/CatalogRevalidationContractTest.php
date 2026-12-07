@@ -251,6 +251,12 @@ class CatalogRevalidationContractTest extends ContractTestCase
         $this->assertTrue($client->flushPendingRegistrations()['success']);
 
         $this->update($world, ['faults' => [['method' => 'GET', 'path' => '/translations', 'status' => 500, 'times' => 1]]]);
-        $this->assertSame('Hola (held)', $this->request($world)->translate('Hello'));
+        $next = $this->request($world);
+        $this->assertSame('Hola (held)', $next->translate('Hello'));
+
+        // The refresh was asked for and refused: a catalog still fresh would
+        // have decided this miss and sent it.
+        $next->translate('Missed while the refresh is refused');
+        $this->assertSame('catalog_unavailable', $next->flushPendingRegistrations()['reason']);
     }
 }

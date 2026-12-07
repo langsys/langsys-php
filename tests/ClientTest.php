@@ -8,7 +8,6 @@ use Langsys\SDK\Cache\NullCache;
 use Langsys\SDK\Exception\LangsysException;
 use Langsys\SDK\Html\HtmlParser;
 use Langsys\SDK\Tests\Mock\MockHttpClient;
-use Langsys\SDK\Tests\Mock\ErrorThrowingCache;
 use Langsys\SDK\Tests\Mock\ErrorThrowingHttpClient;
 use Langsys\SDK\Tests\Mock\ThrowingHttpClient;
 use PHPUnit\Framework\TestCase;
@@ -1236,31 +1235,6 @@ class ClientTest extends TestCase
         $client->setLocale(null);
 
         $this->assertStringContainsString($expected, $call($client));
-    }
-
-    /**
-     * And the post-flush cache clear at Client.php:1790. A flush that succeeded
-     * must not be reported as failed because invalidating the catalog afterwards
-     * raised an \Error.
-     */
-    public function testFlushSurvivesAnErrorWhileClearingTheCache()
-    {
-        $mockHttp = new MockHttpClient();
-        $mockHttp->setResponse('GET', 'authorize-project/project-id', [
-            'data' => ['key_type' => 'write', 'write_enabled' => true],
-        ]);
-        $mockHttp->setResponse('GET', 'translations', ['data' => ['__uncategorized__' => []]]);
-        $mockHttp->setResponse('POST', 'translatable-items', ['status' => true]);
-
-        $cache = new ErrorThrowingCache();
-        $client = $this->createClientWithMockHttp($mockHttp, $cache);
-        $client->setLocale('es-es');
-        $client->translate('Hello');
-
-        $result = $client->flushPendingRegistrations();
-
-        $this->assertTrue($result['success'], 'the registration succeeded; only the cache clear failed');
-        $this->assertSame(1, $result['phrases']);
     }
 
     /**

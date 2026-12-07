@@ -46,12 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refresh is tried again after the failed fetch's backoff, which each `Client` keeps for
   itself: under PHP-FPM, where every request builds its own, each request asks a failing
   API once.
-- **A registration keeps the cached catalog.** After a request registers phrases or content
-  blocks, and after a `sync()` that registered, the catalog held for that locale stays in
-  the cache with its ETag and is due at once, where it was deleted. The next request asks
+- **A registration keeps the cached catalog.** After the flush at the end of a request
+  registers phrases or content blocks, the catalog held for the request's locale stays in
+  the cache with its ETag and is due at once, where it was deleted, and a `sync()` that
+  registered does the same for the locale it was given. The next request asks
   the API about it: a registration that changed the catalog is answered in full, one that
   changed nothing with a `304`, and if that read fails the catalog held keeps serving
-  instead of the page falling back to source text. `clearCache()` deletes, as before.
+  instead of the page falling back to source text. A cache that fails while the catalog is
+  marked fails neither the flush nor the `sync()`: a warning is logged, `The cached catalog
+  could not be marked due for refresh`, and the catalog is served until its freshness ends.
+  `clearCache()` deletes, as before.
 - **A cache you implement yourself** (`CacheInterface`) is given the entry's whole lifetime,
   `cache_ttl` plus seven days, as `set()`'s `$ttl`, and the catalog is fresh for `cache_ttl`.
   If your cache was built with a lifetime of its own and ignores `$ttl`, set `cache_ttl` to

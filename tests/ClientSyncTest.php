@@ -15,12 +15,13 @@ class ClientSyncTest extends TestCase
     use BuildsMockClient;
 
     /**
-     * A locale in any spelling clears the catalog the next request reads, as
-     * every other entry point normalises it.
+     * A locale in any spelling marks the cached catalog due, so the next
+     * request reads it as the API holds it, as every other entry point
+     * normalises it.
      *
      * @dataProvider spellingProvider
      */
-    public function testASyncClearsTheCachedCatalogWhateverTheLocaleSpelling($spelling): void
+    public function testAfterASyncTheNextRequestReadsTheCatalogAsItIsNowWhateverTheLocaleSpelling($spelling): void
     {
         // Keys compared byte for byte, as Redis compares them.
         $cache = new class implements CacheInterface {

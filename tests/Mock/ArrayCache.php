@@ -20,13 +20,20 @@ class ArrayCache implements CacheInterface
     /** @var int */
     public $writes = 0;
 
+    /** @var string[] The methods, of `get` and `set`, that fail with an \Error, as a driver whose store went away does */
+    public $refuses = [];
+
     public function get($key)
     {
+        $this->refuse('get');
+
         return array_key_exists($key, $this->entries) ? $this->entries[$key] : null;
     }
 
     public function set($key, $value, $ttl = null)
     {
+        $this->refuse('set');
+
         $this->entries[$key] = $value;
         $this->ttls[$key] = $ttl;
         $this->writes++;
@@ -52,5 +59,12 @@ class ArrayCache implements CacheInterface
         $this->ttls = [];
 
         return true;
+    }
+
+    private function refuse($method)
+    {
+        if (in_array($method, $this->refuses, true)) {
+            throw new \TypeError('an \Error from the cache, not an \Exception');
+        }
     }
 }

@@ -79,6 +79,7 @@ class MockHttpClient extends HttpClient
      * a conditional read sees it. $answer is given the recorded request, whose
      * `if_none_match` is the ETag it named, and returns
      * ['status' => int, 'headers' => [name => value], 'data' => array].
+     * For a POST it receives the request and returns the response body.
      *
      * @param string $method
      * @param string $endpoint
@@ -193,6 +194,10 @@ class MockHttpClient extends HttpClient
             'endpoint' => $endpoint,
             'data' => $data,
         ];
+
+        if (isset($this->answers['POST:' . $endpoint])) {
+            return call_user_func($this->answers['POST:' . $endpoint], end($this->requests));
+        }
 
         return $this->findResponse('POST', $endpoint);
     }

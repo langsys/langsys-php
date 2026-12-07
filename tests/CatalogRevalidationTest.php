@@ -979,6 +979,89 @@ class CatalogRevalidationTest extends TestCase
         $this->assertSame('W/"one"', $this->catalogReads()[$reads]['if_none_match']);
     }
 
+    /**
+     * A flush that sent only a content block marks the catalog as one that
+     * sent phrases does.
+     */
+    public function testAFlushThatSentOnlyAContentBlockLeavesTheCatalogDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Hello', null, 'UI');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'es-es');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertSame([0, 1], [$result['phrases'], $result['content_blocks']], 'control: only the block was sent');
+
+        $this->assertSame(0, $this->cache->entries[self::KEY]['fetched_at']);
+        $this->request()->translate('Hello', null, 'UI');
+        $this->assertCount(2, $this->catalogReads(), 'the next request asks about it');
+    }
+
+    /**
+     * A flush that registered part of what it held changed the catalog as
+     * much as one that registered all of it.
+     */
+    public function testAFlushThatRegisteredOnlyPartLeavesTheCatalogDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $this->http->answerWith('POST', 'translatable-items', function ($request) {
+            foreach ($request['data']['translatable_items'] as $item) {
+                if (isset($item['type']) && $item['type'] === 'content_block') {
+                    throw new ApiException('Refused', 500);
+                }
+            }
+
+            return ['status' => true];
+        });
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'es-es');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertFalse($result['success'], 'control: the block was refused');
+        $this->assertSame(1, $result['phrases'], 'control: the phrase was registered');
+
+        $this->assertSame(0, $this->cache->entries[self::KEY]['fetched_at']);
+    }
+
+    /**
+     * Marking the catalog due is the cache's work, and a cache that fails at
+     * it undoes nothing the API accepted: the flush and the sync report what
+     * they registered, and the failure is logged as a warning.
+     *
+     * @dataProvider cacheFailureProvider
+     */
+    public function testACacheThatFailsAtTheMarkFailsNeitherTheFlushNorTheSync($method): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $this->request()->translate('Hello', null, 'UI');
+
+        // The cache fails from the moment the API accepts a registration.
+        $this->http->answerWith('POST', 'translatable-items', function () use ($method) {
+            $this->cache->refuses = [$method];
+
+            return ['status' => true];
+        });
+
+        $logger = new SpyLogger();
+        $client = $this->request(['logger' => $logger]);
+        $client->translate('Not held', null, 'UI');
+        $this->assertTrue($client->flushPendingRegistrations()['success'], 'the registration succeeded; only the mark failed');
+        $this->assertSame(['The cached catalog could not be marked due for refresh'], $logger->messagesAt('warning'));
+
+        $this->cache->refuses = [];
+        $result = $this->request()->sync([['phrase' => 'New', 'category' => 'UI']], 'es-es');
+        $this->assertTrue($result['synced']);
+        $this->assertSame(['Not held', 'New'], $this->registered());
+        $this->assertSame([$method], $this->cache->refuses, 'control: the cache failed under the sync too');
+    }
+
+    public function cacheFailureProvider()
+    {
+        return ['the read fails' => ['get'], 'the write fails' => ['set']];
+    }
+
     public function localeSpellingProvider()
     {
         return ['canonical' => ['es-es'], 'region in capitals' => ['es-ES'], 'underscore' => ['es_ES']];

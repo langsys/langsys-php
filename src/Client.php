@@ -1392,11 +1392,21 @@ class Client
         $locale = LocaleDetector::normalize($locale);
         unset($this->translationsMemoryCache[$locale]);
 
-        $cacheKey = $this->catalogCacheKey($locale);
-        $held = $this->heldCatalog($cacheKey, $locale);
+        // The mark is the cache's work, and what was registered stands
+        // whether or not the cache does it: a cache that fails leaves the
+        // catalog held fresh until its freshness ends.
+        try {
+            $cacheKey = $this->catalogCacheKey($locale);
+            $held = $this->heldCatalog($cacheKey, $locale);
 
-        if ($held !== null) {
-            $this->storeCatalog($cacheKey, $held['etag'], 0, $held['catalog']);
+            if ($held !== null) {
+                $this->storeCatalog($cacheKey, $held['etag'], 0, $held['catalog']);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning('The cached catalog could not be marked due for refresh', [
+                'locale' => $locale,
+                'error' => $e->getMessage(),
+            ]);
         }
     }
 
@@ -4843,7 +4853,7 @@ class Client
                     $this->markCatalogDue($locale);
                 }
             } catch (\Throwable $e) {
-                // A cache that fails here costs nothing but the mark.
+                // A locale that cannot be resolved costs nothing but the mark.
             }
         }
 

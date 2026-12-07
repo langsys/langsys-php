@@ -1170,10 +1170,14 @@ request asks the API whether it changed, sending the `ETag` the catalog arrived 
   3 seconds, doubling to 5 minutes; under PHP-FPM, where each request builds its own
   `Client`, every request asks a failing API once.
 
-A registration makes the catalog due at once. After a request registers phrases or content
-blocks, or a `sync()` registers, the catalog held for that locale stays in the cache with
-its ETag, and the next request asks the API about it whatever its age: the catalog with the
-new items arrives in full, or a `304` when nothing changed.
+Registering what a request queued makes the catalog due at once. After the flush at the end
+of a request registers phrases or content blocks, the catalog held for the request's locale
+stays in the cache with its ETag, and the next request asks the API about it whatever its
+age: the catalog with the new items arrives in full, or a `304` when nothing changed. A
+`sync()` that registered does the same for the locale it was given. A registration you make
+yourself (`registerPhrases()`, `registerContentBlock()`, `applySync()`,
+`importLegacyTranslations()`) leaves the cached catalog as it is: call `clearCache($locale)`
+after one when the next request must read its result.
 
 An ETag is sent only for the catalog it came with: the same project, locale and request
 capabilities. An API that sends no ETag is asked for the whole catalog each time it is due,
@@ -1264,6 +1268,7 @@ Each log entry includes a `context` object with relevant data. Here are the cont
 | `Translations cache miss` | debug | `locale` |
 | `Translations due for refresh` | debug | `locale` |
 | `Translations refresh failed; the catalog held keeps serving` | warning | `locale`, `error` |
+| `The cached catalog could not be marked due for refresh` | warning | `locale`, `error` |
 | `Cache set` | debug | `key`, `ttl` |
 | `Cache delete` | debug | `key`, `success` |
 | `Cache cleared` | debug | `files_removed` (file cache) or `keys_removed` (Redis) |
