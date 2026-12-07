@@ -9,6 +9,6 @@ return [
     'index' => 16,
     'runs' => 8,
     'worlds' => [
-        'hello' => ['count' => 5, 'projects' => ['p1' => ['target_locales' => ['es-es'], 'phrases' => [['phrase' => 'Hello', 'translations' => ['es-es' => 'Hola']]]]], 'keys' => ['write' => ['project' => 'p1', 'type' => 'write']]],
+        'hello' => ['count' => 7, 'projects' => ['p1' => ['target_locales' => ['es-es'], 'phrases' => [['phrase' => 'Hello', 'translations' => ['es-es' => 'Hola']]]]], 'keys' => ['write' => ['project' => 'p1', 'type' => 'write']]],
     ],
 ];

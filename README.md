@@ -1170,6 +1170,11 @@ request asks the API whether it changed, sending the `ETag` the catalog arrived 
   3 seconds, doubling to 5 minutes; under PHP-FPM, where each request builds its own
   `Client`, every request asks a failing API once.
 
+A registration makes the catalog due at once. After a request registers phrases or content
+blocks, or a `sync()` registers, the catalog held for that locale stays in the cache with
+its ETag, and the next request asks the API about it whatever its age: the catalog with the
+new items arrives in full, or a `304` when nothing changed.
+
 An ETag is sent only for the catalog it came with: the same project, locale and request
 capabilities. An API that sends no ETag is asked for the whole catalog each time it is due,
 and so is one whose ETag is not visible ASCII of at most 1024 bytes, which is not kept.

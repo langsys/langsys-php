@@ -195,4 +195,62 @@ class CatalogRevalidationContractTest extends ContractTestCase
         $this->clock->now += 0.5;
         $this->assertSame('Buenas', $client->translate('Hello'), 'after the window the refresh is tried again');
     }
+
+    /**
+     * The phrases the catalog held in the cache lists, under any category.
+     *
+     * @return string[]
+     */
+    private function phrasesHeld(World $world)
+    {
+        $phrases = [];
+        foreach ($this->cache->entries[$this->key($world)]['catalog'] as $entries) {
+            foreach ($entries as $name => $value) {
+                if (!is_array($value)) {
+                    $phrases[] = (string) $name;
+                }
+            }
+        }
+
+        return $phrases;
+    }
+
+    /**
+     * After a registration the catalog held is due at once and keeps its
+     * ETag. The API's catalog now lists the phrase, so the ETag no longer
+     * names it: the next request, with no time passed, is answered in full.
+     */
+    public function testAfterARegistrationTheNextRequestDownloadsTheChangedCatalog(): void
+    {
+        $world = $this->world('hello');
+        $this->fetchAndMark($world);
+        $etag = $this->cache->entries[$this->key($world)]['etag'];
+
+        $client = $this->request($world);
+        $client->translate('Registered just now');
+        $this->assertTrue($client->flushPendingRegistrations()['success']);
+        $this->assertSame($etag, $this->cache->entries[$this->key($world)]['etag'], 'the catalog is still held, with its ETag');
+        $this->assertNotContains('Registered just now', $this->phrasesHeld($world), 'control: the copy held is the one from before');
+
+        $this->assertSame('Hola', $this->request($world)->translate('Hello'), 'the copy held was replaced');
+        $this->assertNotSame($etag, $this->cache->entries[$this->key($world)]['etag']);
+        $this->assertContains('Registered just now', $this->phrasesHeld($world));
+    }
+
+    /**
+     * When the read after a registration is refused, the catalog held keeps
+     * serving (CACHE-2).
+     */
+    public function testAfterARegistrationARefusedRefreshStillServesTheCatalogHeld(): void
+    {
+        $world = $this->world('hello');
+        $this->fetchAndMark($world);
+
+        $client = $this->request($world);
+        $client->translate('Registered just now');
+        $this->assertTrue($client->flushPendingRegistrations()['success']);
+
+        $this->update($world, ['faults' => [['method' => 'GET', 'path' => '/translations', 'status' => 500, 'times' => 1]]]);
+        $this->assertSame('Hola (held)', $this->request($world)->translate('Hello'));
+    }
 }

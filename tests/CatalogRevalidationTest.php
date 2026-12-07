@@ -802,6 +802,189 @@ class CatalogRevalidationTest extends TestCase
     }
 
     /**
+     * A registration may have changed the catalog, so the one held is due at
+     * once: it stays in the cache with its ETag, and the next request asks
+     * the API about it. A registration that changed nothing is answered 304,
+     * and the catalog is fresh again.
+     */
+    public function testARegistrationLeavesTheCatalogHeldAndDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $this->assertTrue($client->flushPendingRegistrations()['success']);
+        $this->assertSame(['Not held'], $this->registered(), 'control: the miss was registered');
+
+        $this->assertArrayHasKey(self::KEY, $this->cache->entries, 'the catalog is still held');
+        $this->assertSame('W/"one"', $this->cache->entries[self::KEY]['etag']);
+        $this->assertSame(['UI' => ['Hello' => 'Hola']], $this->cache->entries[self::KEY]['catalog'], 'as the API sent it, without what the request queued');
+        $this->assertSame(self::TTL + Client::CATALOG_HOLD, $this->cache->ttls[self::KEY]);
+
+        // The next request, a second later: by its age the catalog is fresh.
+        $this->clock->now += 1;
+        $this->assertSame('Hola', $this->request()->translate('Hello', null, 'UI'));
+        $this->assertCount(2, $this->catalogReads(), 'the API is asked');
+        $this->assertSame('W/"one"', $this->catalogReads()[1]['if_none_match']);
+        $this->assertSame((int) $this->clock->now, $this->cache->entries[self::KEY]['fetched_at']);
+
+        $this->clock->now += 1;
+        $this->request()->translate('Hello', null, 'UI');
+        $this->assertCount(2, $this->catalogReads(), 'answered 304, it is fresh again');
+    }
+
+    /**
+     * The Client that registered asks too, on its next request.
+     */
+    public function testTheClientThatRegisteredAsksAboutTheCatalogOnItsNextRequest(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $client->flushPendingRegistrations();
+
+        $client->resetRequestState();
+        $client->setLocale('es-es');
+        $this->assertSame('Hola', $client->translate('Hello', null, 'UI'));
+        $this->assertCount(2, $this->catalogReads());
+        $this->assertSame('W/"one"', $this->catalogReads()[1]['if_none_match']);
+    }
+
+    /**
+     * A read later in the request that registered asks as well: the request's
+     * own copy of the catalog is from before the registration.
+     */
+    public function testAReadAfterTheFlushInTheSameRequestAsksAboutTheCatalog(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $client->flushPendingRegistrations();
+        $this->assertCount(1, $this->catalogReads(), 'control: the flush itself reads no catalog');
+
+        $this->assertSame('Hola', $client->translate('Hello', null, 'UI'));
+        $this->assertCount(2, $this->catalogReads());
+        $this->assertSame('W/"one"', $this->catalogReads()[1]['if_none_match']);
+    }
+
+    /**
+     * A registration that changed the catalog is answered in full, and the
+     * new catalog replaces the one held.
+     */
+    public function testACatalogARegistrationChangedIsDownloadedByTheNextRequest(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $client->flushPendingRegistrations();
+
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola', 'Not held' => '']], 'W/"two"');
+        $this->request()->translate('Hello', null, 'UI');
+
+        $this->assertSame('W/"one"', $this->catalogReads()[1]['if_none_match']);
+        $this->assertSame('W/"two"', $this->cache->entries[self::KEY]['etag']);
+        $this->assertSame(['UI' => ['Hello' => 'Hola', 'Not held' => '']], $this->cache->entries[self::KEY]['catalog']);
+    }
+
+    /**
+     * When the read after a registration fails, the catalog held keeps
+     * serving (CACHE-2) and decides no miss, so nothing registers twice.
+     */
+    public function testAfterARegistrationAFailedRefreshStillServesTheCatalogHeld(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+        $client->flushPendingRegistrations();
+
+        $this->http->answerWith('GET', 'translations', function () {
+            throw new ApiException('Could not connect', 0);
+        });
+        $next = $this->request();
+        $this->assertSame('Hola', $next->translate('Hello', null, 'UI'));
+        $next->translate('Not held', null, 'UI');
+        $this->assertSame('catalog_unavailable', $next->flushPendingRegistrations()['reason']);
+        $this->assertSame(['Not held'], $this->registered(), 'registered once');
+    }
+
+    /**
+     * A catalog that never goes stale by its age is still asked about after a
+     * registration, once.
+     */
+    public function testACatalogThatNeverGoesStaleIsAskedAboutAfterARegistration(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request(['cache_ttl' => 0]);
+        $client->translate('Not held', null, 'UI');
+        $client->flushPendingRegistrations();
+        $this->assertArrayHasKey(self::KEY, $this->cache->ttls);
+        $this->assertNull($this->cache->ttls[self::KEY], 'no lifetime was passed');
+
+        $this->request(['cache_ttl' => 0])->translate('Hello', null, 'UI');
+        $this->assertCount(2, $this->catalogReads());
+        $this->assertSame('W/"one"', $this->catalogReads()[1]['if_none_match']);
+
+        $this->clock->now += 365 * 86400;
+        $this->request(['cache_ttl' => 0])->translate('Hello', null, 'UI');
+        $this->assertCount(2, $this->catalogReads(), 'and never again by its age');
+    }
+
+    /**
+     * With no catalog held a registration stores none, and an entry that is
+     * not a catalog is removed, not kept.
+     *
+     * @dataProvider nothingHeldProvider
+     */
+    public function testARegistrationWithNoCatalogHeldStoresNone($entry): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request();
+        $client->translate('Not held', null, 'UI');
+
+        unset($this->cache->entries[self::KEY]);
+        if ($entry !== null) {
+            $this->cache->entries[self::KEY] = $entry;
+        }
+        $client->flushPendingRegistrations();
+
+        $this->assertSame(['Not held'], $this->registered(), 'control: the miss was registered');
+        $this->assertArrayNotHasKey(self::KEY, $this->cache->entries);
+    }
+
+    public function nothingHeldProvider()
+    {
+        return [
+            'nothing held' => [null],
+            'an entry that is no catalog' => ['text'],
+            'an ETag with no catalog' => [['etag' => 'W/"one"', 'fetched_at' => 0]],
+        ];
+    }
+
+    /**
+     * A sync that registered leaves the catalog held and due as a flush does,
+     * whatever the spelling of its locale.
+     *
+     * @dataProvider localeSpellingProvider
+     */
+    public function testASyncThatRegisteredLeavesTheCatalogHeldAndDue($spelling): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $this->request()->translate('Hello', null, 'UI');
+
+        $this->assertTrue($this->request()->sync([['phrase' => 'New', 'category' => 'UI']], $spelling)['synced']);
+        $this->assertSame('W/"one"', $this->cache->entries[self::KEY]['etag'], 'the catalog is still held');
+
+        $reads = count($this->catalogReads());
+        $this->assertSame('Hola', $this->request()->translate('Hello', null, 'UI'));
+        $this->assertCount($reads + 1, $this->catalogReads(), 'the next request asks about it');
+        $this->assertSame('W/"one"', $this->catalogReads()[$reads]['if_none_match']);
+    }
+
+    public function localeSpellingProvider()
+    {
+        return ['canonical' => ['es-es'], 'region in capitals' => ['es-ES'], 'underscore' => ['es_ES']];
+    }
+
+    /**
      * A 304 to a read that named nothing is not an answer the SDK can use:
      * there is no catalog to keep. It fails as any failed fetch does, and
      * nothing is cached.

@@ -1268,24 +1268,9 @@ class Client
 
         $translations = $answer['not_modified'] ? $held['catalog'] : $answer['catalog'];
 
-        // Store in both caches. The entry is the catalog, its ETag and its
-        // age, written whole so the ETag is never beside another catalog,
-        // and it holds no write decision (GATE-4). A catalog that never goes
-        // stale is written with no lifetime of ours: the cache's own applies,
-        // since what 0 means is each cache's to say.
+        // Store in both caches.
         if ($useCache) {
-            $freshFor = $this->catalogFreshness();
-            $entry = [
-                'etag' => $answer['etag'],
-                'fetched_at' => (int) $this->currentTime(),
-                'catalog' => $translations,
-            ];
-
-            if ($freshFor > 0) {
-                $this->cache->set($cacheKey, $entry, $freshFor + self::CATALOG_HOLD);
-            } else {
-                $this->cache->set($cacheKey, $entry);
-            }
+            $this->storeCatalog($cacheKey, $answer['etag'], (int) $this->currentTime(), $translations);
         }
         $this->translationsMemoryCache[$memoryKey] = $translations;
 
@@ -1352,8 +1337,64 @@ class Client
     }
 
     /**
+     * Write a catalog to the persistent cache: one entry holding the catalog,
+     * its ETag and the time it was fetched, written whole so the ETag is never
+     * beside another catalog. It holds no write decision (GATE-4).
+     *
+     * The entry is kept for its freshness and CATALOG_HOLD past it. A catalog
+     * that never goes stale is written with no lifetime of ours: the cache's
+     * own applies, since what 0 means is each cache's to say.
+     *
+     * @param string $cacheKey
+     * @param string|null $etag
+     * @param int $fetchedAt 0 for a catalog that is due at once
+     * @param array $catalog
+     * @return void
+     */
+    protected function storeCatalog($cacheKey, $etag, $fetchedAt, array $catalog)
+    {
+        $freshFor = $this->catalogFreshness();
+        $entry = [
+            'etag' => $etag,
+            'fetched_at' => $fetchedAt,
+            'catalog' => $catalog,
+        ];
+
+        if ($freshFor > 0) {
+            $this->cache->set($cacheKey, $entry, $freshFor + self::CATALOG_HOLD);
+        } else {
+            $this->cache->set($cacheKey, $entry);
+        }
+    }
+
+    /**
+     * Mark a locale's catalog as due, after a write that may have changed it.
+     *
+     * The catalog held stays in the persistent cache with its ETag, so the
+     * next read asks the API about it: a write that changed the catalog is
+     * answered in full, one that changed nothing with a 304, and if that read
+     * fails the catalog held keeps serving (CACHE-2). The request's own copy
+     * is dropped, so a later read in it asks too.
+     *
+     * @param string $locale
+     * @return void
+     */
+    protected function markCatalogDue($locale)
+    {
+        $locale = LocaleDetector::normalize($locale);
+        unset($this->translationsMemoryCache[$locale]);
+
+        $cacheKey = $this->catalogCacheKey($locale);
+        $held = $this->heldCatalog($cacheKey, $locale);
+
+        if ($held !== null) {
+            $this->storeCatalog($cacheKey, $held['etag'], 0, $held['catalog']);
+        }
+    }
+
+    /**
      * Whether a held catalog is inside its freshness, counted from its last
-     * fetch or 304.
+     * fetch or 304. One marked due, its time 0, is never fresh.
      *
      * @param array $held
      * @return bool
@@ -1362,7 +1403,8 @@ class Client
     {
         $freshFor = $this->catalogFreshness();
 
-        return $freshFor <= 0 || $this->currentTime() - $held['fetched_at'] < $freshFor;
+        return $held['fetched_at'] > 0
+            && ($freshFor <= 0 || $this->currentTime() - $held['fetched_at'] < $freshFor);
     }
 
     /**
@@ -2774,9 +2816,8 @@ class Client
             $this->registerPhrases($newPhrases);
             $result['synced'] = true;
 
-            // Invalidate cache and fetch fresh translations. clearCache()
-            // normalises the locale, so es-ES clears the es-es entry.
-            $this->clearCache($locale);
+            // The catalog held is due, and the answer is read fresh.
+            $this->markCatalogDue($locale);
             $result['translations'] = $this->getTranslations($locale, false);
         }
 
@@ -4769,7 +4810,8 @@ class Client
             $this->noteSendFailure();
         }
 
-        // Clear translation cache if we registered anything
+        // What was registered may have changed the catalog: the one held is
+        // due.
         if ($result['phrases'] > 0 || $result['content_blocks'] > 0) {
             $this->logger->info('Pending registrations flushed', [
                 'phrases' => $result['phrases'],
@@ -4779,10 +4821,10 @@ class Client
             try {
                 $locale = $this->getLocale();
                 if ($locale !== null) {
-                    $this->clearCache($locale);
+                    $this->markCatalogDue($locale);
                 }
             } catch (\Throwable $e) {
-                // Ignore cache clear errors
+                // A cache that fails here costs nothing but the mark.
             }
         }
 
