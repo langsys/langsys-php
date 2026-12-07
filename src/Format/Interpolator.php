@@ -367,123 +367,276 @@ class Interpolator
      * The pattern with each `#` and style-less `{n, number}` given a number
      * replaced by an argument of its own, whose value, in $plain, is the number
      * as plain digits. A plural keeps its own argument, so it still selects by
-     * the number. `#` belongs to the plural whose branch holds it directly, as
-     * ICU reads it: in a select's branch it is text.
+     * the number. The pattern is read as ICU reads it: `#` belongs to the
+     * plural whose branch holds it directly and is text in a select's branch,
+     * and what an apostrophe quotes is text. A pattern ICU would not parse
+     * comes back as it was given.
      *
      * @param string $text
      * @param array $params
      * @param string $prefix
      * @param array $plain Filled with argument name => plain digits
-     * @param string|null $hash The argument a `#` here stands for
-     * @param int $offset That plural's offset
-     * @param int $depth
      * @return string
      */
-    protected function plainNumberPattern($text, array $params, $prefix, array &$plain, $hash = null, $offset = 0, $depth = 0)
+    protected function plainNumberPattern($text, array $params, $prefix, array &$plain)
     {
-        if ($depth > self::MAX_ICU_DEPTH) {
+        $found = [];
+        $i = 0;
+        $out = $this->plainNumberMessage($text, $i, $params, $prefix, $found, null, 0, 0);
+
+        if ($out === null) {
             return $text;
         }
 
-        $out = '';
-        $length = strlen($text);
-        $i = 0;
-
-        while ($i < $length) {
-            $char = $text[$i];
-
-            if ($char === '#' && $hash !== null) {
-                $out .= $this->plainArgument($this->toIcuValue($params[$hash]) - $offset, $prefix, $plain);
-                $i++;
-                continue;
-            }
-
-            if ($char !== '{') {
-                $out .= $char;
-                $i++;
-                continue;
-            }
-
-            $end = $this->matchingBrace($text, $i);
-
-            if ($end === null) {
-                $out .= substr($text, $i);
-                break;
-            }
-
-            $out .= $this->plainNumberArgument(substr($text, $i + 1, $end - $i - 1), $params, $prefix, $plain, $depth);
-            $i = $end + 1;
-        }
+        $plain = $found;
 
         return $out;
     }
 
     /**
-     * One argument of plainNumberPattern(), braces included.
+     * One message of plainNumberPattern(): the whole pattern, or a branch of a
+     * plural or select, read from $i to the brace that closes the branch.
      *
-     * @param string $body The text between the argument's braces
+     * An apostrophe opens quoted text only before a brace, or before `#` in a
+     * plural's branch; anywhere else it is an apostrophe. Two together are one
+     * apostrophe, inside a quote too.
+     *
+     * @param string $text
+     * @param int $i Where to read from; left on the closing brace, or at the end
      * @param array $params
      * @param string $prefix
      * @param array $plain
+     * @param string|null $plural The plural argument a `#` here stands for
+     * @param int|float $offset That plural's offset
      * @param int $depth
-     * @return string
+     * @return string|null Null when ICU would not parse it
      */
-    protected function plainNumberArgument($body, array $params, $prefix, array &$plain, $depth)
+    protected function plainNumberMessage($text, &$i, array $params, $prefix, array &$plain, $plural, $offset, $depth)
     {
-        $comma = strpos($body, ',');
-
-        if ($comma === false) {
-            return '{' . $body . '}';
+        if ($depth > self::MAX_ICU_DEPTH) {
+            return null;
         }
-
-        $name = trim(substr($body, 0, $comma));
-        $rest = substr($body, $comma + 1);
-        $secondComma = strpos($rest, ',');
-        $type = strtolower(trim($secondComma === false ? $rest : substr($rest, 0, $secondComma)));
-        $value = array_key_exists($name, $params) ? $this->toIcuValue($params[$name]) : null;
-        $numeric = is_int($value) || is_float($value);
-
-        if ($type === 'number' && $secondComma === false) {
-            return $numeric ? $this->plainArgument($value, $prefix, $plain) : '{' . $body . '}';
-        }
-
-        if ($secondComma === false || !in_array($type, ['plural', 'selectordinal', 'select'], true)) {
-            return '{' . $body . '}';
-        }
-
-        $branches = substr($rest, $secondComma + 1);
-        $hash = $type !== 'select' && $numeric ? $name : null;
-        $offset = $hash !== null && preg_match('/^\s*offset\s*:\s*(\d+)/', $branches, $match) ? (int) $match[1] : 0;
 
         $out = '';
-        $length = strlen($branches);
-        $i = 0;
+        $length = strlen($text);
 
         while ($i < $length) {
-            if ($branches[$i] !== '{') {
-                $out .= $branches[$i];
+            $char = $text[$i];
+
+            if ($char === "'") {
+                $next = $i + 1 < $length ? $text[$i + 1] : '';
+
+                if ($next === "'") {
+                    $out .= "''";
+                    $i += 2;
+                    continue;
+                }
+
+                if ($next !== '{' && $next !== '}' && !($next === '#' && $plural !== null)) {
+                    $out .= $char;
+                    $i++;
+                    continue;
+                }
+
+                $end = $i + 1;
+
+                while (true) {
+                    $close = strpos($text, "'", $end);
+
+                    if ($close === false) {
+                        $end = $length;
+                        break;
+                    }
+
+                    $end = $close + 1;
+
+                    if ($end < $length && $text[$end] === "'") {
+                        $end++;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                $out .= substr($text, $i, $end - $i);
+                $i = $end;
+                continue;
+            }
+
+            if ($char === '#' && $plural !== null) {
+                $value = array_key_exists($plural, $params) ? $this->toIcuValue($params[$plural]) : null;
+                $out .= $this->isPlainNumber($value)
+                    ? $this->plainArgument($offset ? $value - $offset : $value, $prefix, $plain)
+                    : $char;
                 $i++;
                 continue;
             }
 
-            $end = $this->matchingBrace($branches, $i);
-
-            if ($end === null) {
-                $out .= substr($branches, $i);
-                break;
+            if ($char === '}' && $depth > 0) {
+                return $out;
             }
 
-            $out .= '{' . $this->plainNumberPattern(substr($branches, $i + 1, $end - $i - 1), $params, $prefix, $plain, $hash, $offset, $depth + 1) . '}';
-            $i = $end + 1;
+            if ($char === '{') {
+                $argument = $this->plainNumberArgument($text, $i, $params, $prefix, $plain, $depth);
+
+                if ($argument === null) {
+                    return null;
+                }
+
+                $out .= $argument;
+                continue;
+            }
+
+            $out .= $char;
+            $i++;
         }
 
-        return '{' . substr($body, 0, $comma + 1) . substr($rest, 0, $secondComma + 1) . $out . '}';
+        return $depth > 0 ? null : $out;
+    }
+
+    /**
+     * One argument of plainNumberMessage(), braces included.
+     *
+     * @param string $text
+     * @param int $i On the argument's opening brace; left past its closing one
+     * @param array $params
+     * @param string $prefix
+     * @param array $plain
+     * @param int $depth
+     * @return string|null Null when ICU would not parse it
+     */
+    protected function plainNumberArgument($text, &$i, array $params, $prefix, array &$plain, $depth)
+    {
+        $length = strlen($text);
+        $start = $i;
+        $nameEnd = $start + 1 + strcspn($text, ",{}'", $start + 1);
+
+        if ($nameEnd >= $length) {
+            return null;
+        }
+
+        if ($text[$nameEnd] === '}') {
+            $i = $nameEnd + 1;
+
+            return substr($text, $start, $i - $start);
+        }
+
+        $typeEnd = $nameEnd + 1 + strcspn($text, ",{}'", $nameEnd + 1);
+
+        if ($text[$nameEnd] !== ',' || $typeEnd >= $length || ($text[$typeEnd] !== ',' && $text[$typeEnd] !== '}')) {
+            return null;
+        }
+
+        $name = $this->trimIcuSpace(substr($text, $start + 1, $nameEnd - $start - 1));
+        $type = strtolower($this->trimIcuSpace(substr($text, $nameEnd + 1, $typeEnd - $nameEnd - 1)));
+        $value = array_key_exists($name, $params) ? $this->toIcuValue($params[$name]) : null;
+
+        if ($text[$typeEnd] === '}') {
+            $i = $typeEnd + 1;
+
+            return $type === 'number' && $this->isPlainNumber($value)
+                ? $this->plainArgument($value, $prefix, $plain)
+                : substr($text, $start, $i - $start);
+        }
+
+        $k = $typeEnd + 1;
+
+        if ($type !== 'plural' && $type !== 'selectordinal' && $type !== 'select') {
+            // A style, as `{n, number, integer}` has: an apostrophe quotes
+            // whatever follows it, and the argument ends at its own brace.
+            $nested = 0;
+
+            while ($k < $length) {
+                if ($text[$k] === "'") {
+                    $close = strpos($text, "'", $k + 1);
+
+                    if ($close === false) {
+                        return null;
+                    }
+
+                    $k = $close + 1;
+                    continue;
+                }
+
+                if ($text[$k] === '{') {
+                    $nested++;
+                } elseif ($text[$k] === '}') {
+                    if ($nested === 0) {
+                        $i = $k + 1;
+
+                        return substr($text, $start, $i - $start);
+                    }
+
+                    $nested--;
+                }
+
+                $k++;
+            }
+
+            return null;
+        }
+
+        $plural = $type === 'select' ? null : $name;
+        $offset = $plural !== null && preg_match('/\G\s*offset:\s*(\d+(?:\.\d+)?)/', $text, $match, 0, $k) ? $match[1] + 0 : 0;
+        $out = substr($text, $start, $k - $start);
+
+        while (true) {
+            $selector = strcspn($text, '{}', $k);
+            $out .= substr($text, $k, $selector);
+            $k += $selector;
+
+            if ($k >= $length) {
+                return null;
+            }
+
+            if ($text[$k] === '}') {
+                $i = $k + 1;
+
+                return $out . '}';
+            }
+
+            $k++;
+            $branch = $this->plainNumberMessage($text, $k, $params, $prefix, $plain, $plural, $offset, $depth + 1);
+
+            if ($branch === null) {
+                return null;
+            }
+
+            $out .= '{' . $branch . '}';
+            $k++;
+        }
+    }
+
+    /**
+     * Whether a value is one a plural counts by and `#` prints: a number, or
+     * text that is one, which the framework a key came from printed as written.
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    protected function isPlainNumber($value)
+    {
+        return is_int($value) || is_float($value) || (is_string($value) && is_numeric($value));
+    }
+
+    /**
+     * A name or a type without the white space ICU allows around it, the
+     * direction marks a right-to-left translation carries included.
+     *
+     * @param string $text
+     * @return string
+     */
+    protected function trimIcuSpace($text)
+    {
+        $space = '(?:\s|\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9])+';
+
+        return preg_replace('/^' . $space . '|' . $space . '$/', '', $text);
     }
 
     /**
      * A new argument holding a number as plain digits.
      *
-     * @param int|float $value
+     * @param int|float|string $value
      * @param string $prefix
      * @param array $plain
      * @return string

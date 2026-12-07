@@ -1442,6 +1442,66 @@ class InterpolatorTest extends TestCase
         $this->assertSame('# 1234', $this->interpolator->interpolate('{n, plural, other {{g, select, other {#}} #}}', ['n' => 1234, 'g' => 'x'], 'en-us', true));
     }
 
+    /**
+     * ICU's apostrophe makes a `#` or a brace text, and only where ICU reads
+     * one as syntax: `'#'` quotes in a plural's branch and is three characters
+     * of text in a select's. The grouped rendering of each pattern is the
+     * control: plain numbers change the digits and nothing else.
+     *
+     * @dataProvider quotedSyntaxProvider
+     */
+    public function testPlainNumbersLeaveQuotedSyntaxAsText($pattern, array $params, $plain, $grouped): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame($grouped, $this->interpolator->interpolate($pattern, $params, 'en-us'), 'the control');
+        $this->assertSame($plain, $this->interpolator->interpolate($pattern, $params, 'en-us', true));
+    }
+
+    public function quotedSyntaxProvider()
+    {
+        return [
+            'a quoted # beside the number' => ["{count, plural, other {Ticket '#'# of '{'x'}'}}", ['count' => 1234], 'Ticket #1234 of {x}', 'Ticket #1,234 of {x}'],
+            'a quoted # and brace in one quote' => ["{n, plural, other {'#{' #}}", ['n' => 1234], '#{ 1234', '#{ 1,234'],
+            'a quoted brace with no partner' => ["{n, plural, other {a '{' and #}}", ['n' => 1234], 'a { and 1234', 'a { and 1,234'],
+            'a doubled apostrophe and a lone one' => ["{n, plural, other {It''s # o'clock}}", ['n' => 1234], "It's 1234 o'clock", "It's 1,234 o'clock"],
+            'a doubled apostrophe inside a quote' => ["{n, plural, other {'#''#' #}}", ['n' => 1234], "#'# 1234", "#'# 1,234"],
+            'a quoted number argument' => ["{n, plural, other {# '{n, number}' {n, number}}}", ['n' => 1234], '1234 {n, number} 1234', '1,234 {n, number} 1,234'],
+            'a quoted number argument outside a plural' => ["'{n, number}' {n, number}", ['n' => 1234], '{n, number} 1234', '{n, number} 1,234'],
+            'an apostrophe before # in a select is text' => ["{n, plural, other {{g, select, other {it's '#' #}} #}}", ['n' => 1234, 'g' => 'x'], "it's '#' # 1234", "it's '#' # 1,234"],
+            'a quote open to the end of the phrase' => ["{n, number} and '{open", ['n' => 1234], '1234 and {open', '1,234 and {open'],
+            'a direction mark beside a name and a type' => ["{n\u{200F}, plural, other {# and {m\u{200E} ,\u{200F}number}}}", ['n' => 1234, 'm' => 5678], '1234 and 5678', '1,234 and 5,678'],
+            'an apostrophe before # in a select quotes nothing' => ["{g, select, other {'# {n, number}' x}}", ['g' => 'x', 'n' => 1234], "'# 1234' x", "'# 1,234' x"],
+            'a # in a select on a number is text' => ["{k, select, 1 {# first} other {# rest}}", ['k' => 1], '# first', '# first'],
+            'a doubled apostrophe before an argument' => ["{n, plural, other {''{n, number}''}}", ['n' => 1234], "'1234'", "'1,234'"],
+            'a doubled apostrophe inside a quote, then text' => ["{n, plural, other {'{''x # y' #}}", ['n' => 1234], "{'x # y 1234", "{'x # y 1,234"],
+            'a pattern ICU does not parse' => ['{n, plural, one {# item} other {# items}', ['n' => 1234], '{n, plural, one {# item} other {# items}', '{n, plural, one {# item} other {# items}'],
+            'a typed argument that is no number' => ["{n, plural, other {# and {k, spellout}}}", ['n' => 1234, 'k' => 12], '1234 and twelve', '1,234 and twelve'],
+            'a styled number keeps its style' => ["{n, plural, other {# of {m, number, integer} and {p, number, percent}}}", ['n' => 1234, 'm' => 5678, 'p' => 0.5], '1234 of 5,678 and 50%', '1,234 of 5,678 and 50%'],
+            'a skeleton holding a quote' => ["{n, plural, other {# at {m, number,#,##0 'units {'}}}", ['n' => 1234, 'm' => 5678], '1234 at 5,678 units {', '1,234 at 5,678 units {'],
+        ];
+    }
+
+    /**
+     * A count handed over as text is a number to a plural, and the framework
+     * the key came from printed it as written.
+     */
+    public function testPlainNumbersPrintACountGivenAsTextAsWritten(): void
+    {
+        $this->assertSame('1234 items', $this->interpolator->interpolate('{count, plural, one {# item} other {# items}}', ['count' => '1234'], 'en-us', true));
+        $this->assertSame('1 item', $this->interpolator->interpolate('{count, plural, one {# item} other {# items}}', ['count' => '1'], 'en-us', true));
+        $this->assertSame('12345 pts', $this->interpolator->interpolate('{n, number} pts', ['n' => '12345'], 'en-us', true));
+    }
+
+    public function testPlainNumbersSubtractAnOffsetFromACountGivenAsText(): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame('1233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us', true));
+        $this->assertSame('1,233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us'), 'the control');
+        $this->assertSame('0 items', $this->interpolator->interpolate('{count, plural, other {# items}}', ['count' => 'many'], 'en-us', true), 'text that is no number is intl\'s to print');
+    }
+
     public function testWithoutPlainNumbersTheSameCallsAreGroupedForTheLocale(): void
     {
         $this->requireIntl();

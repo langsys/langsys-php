@@ -247,6 +247,7 @@ class ClientMigrationTest extends TestCase
         $client->setLocale('en-us');
         $this->assertSame('1234 items', $client->translate('cart.items', null, null, null, ['count' => 1234]));
         $this->assertSame('1 item', $client->translate('cart.items', null, null, null, ['count' => 1]));
+        $this->assertSame('1234 items', $client->translate('cart.items', null, null, null, ['count' => '1234']), 'a count given as text');
     }
 
     /**
