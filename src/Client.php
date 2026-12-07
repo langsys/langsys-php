@@ -276,6 +276,13 @@ class Client
     const SEND_BACKOFF_CEILING = 300;
 
     /**
+     * How long the persistent cache keeps a catalog past its freshness, in
+     * seconds, so that one due for refresh is still there to be revalidated,
+     * and to keep serving if the refresh fails.
+     */
+    const CATALOG_HOLD = 604800;
+
+    /**
      * @var array In-memory translations cache (survives across getTranslations calls within same request)
      */
     protected $translationsMemoryCache = [];
@@ -1167,9 +1174,16 @@ class Client
     /**
      * Get translations for a locale.
      *
-     * Uses a three-tier cache: in-memory (request-scoped) → file/redis → API.
-     * Items added via translate()/translateContentBlock() are added to the in-memory
-     * cache immediately, avoiding re-registration within the same request.
+     * Read in three tiers: in memory (the request's own copy, which includes
+     * what it queued), the persistent cache, then the API.
+     *
+     * The persistent cache keeps a catalog with the ETag it arrived with, for
+     * longer than the catalog stays fresh. A fresh one is served as it is.
+     * One that is due is asked about, by its ETag: the API answers `304 Not
+     * Modified` while it is still current, and the catalog held is kept and
+     * is fresh again, or answers the new catalog, which replaces it. A catalog
+     * that arrived without an ETag is downloaded in full when it is due. A
+     * refresh that fails leaves the catalog held serving.
      *
      * @param string $locale Locale code (e.g., 'es-es')
      * @param bool $useCache Whether to use cache
@@ -1179,7 +1193,7 @@ class Client
     {
         $locale = LocaleDetector::normalize($locale);
         $memoryKey = $locale;
-        $cacheKey = 'translations_' . $this->config->getProjectId() . '_' . $locale;
+        $cacheKey = $this->catalogCacheKey($locale);
 
         // Unconfigured, the catalog cannot be read: the read paths render
         // source and queue nothing, as for a fetch that failed, and a flush
@@ -1199,52 +1213,24 @@ class Client
             return $this->translationsMemoryCache[$memoryKey];
         }
 
-        // Check file/redis cache
-        if ($useCache) {
-            $cached = $this->cache->get($cacheKey);
+        $held = $useCache ? $this->heldCatalog($cacheKey, $locale) : null;
 
-            // A hit of the WRONG SHAPE is a miss, not a hit.
-            //
-            // This cache is shared by every request on the host and, on Redis,
-            // by the fleet - so it sees truncated writes, key collisions and
-            // formats written by other SDK versions. A bad entry here reached
-            // the catalog lookup and raised a TypeError out of translate(),
-            // which is a 500 on a customer page. Checked to depth 2: an array
-            // of SCALAR slices satisfies is_array() and then breaks at the
-            // first index into a slice, past the entry-point catch.
-            //
-            // Treated as a miss AND invalidated: degrading on every call while a
-            // poisoned entry sits there for the rest of its TTL is the lesser
-            // fix. Deleting it lets the next request repopulate from the API.
-            if ($cached !== null && !$this->isCatalogShape($cached)) {
-                $this->logger->warning('Discarding malformed translations cache entry', [
-                    'locale' => $locale,
-                    'cache_key' => $cacheKey,
-                    'type' => gettype($cached),
-                ]);
-                $this->cache->delete($cacheKey);
-                $cached = null;
-            }
-
-            if ($cached !== null) {
-                // Store in memory cache for this request
-                $this->translationsMemoryCache[$memoryKey] = $cached;
-                $this->liveCatalogs[$memoryKey] = true;
-                unset($this->unavailableCatalogs[$memoryKey]);
-                $this->logger->debug('Translations cache hit', [
-                    'locale' => $locale,
-                    'source' => 'persistent',
-                ]);
-                return $cached;
-            }
+        if ($held !== null && $this->isFresh($held)) {
+            return $this->serveHeldCatalog($memoryKey, $held, true);
         }
 
-        // Inside a failed fetch's window? Fail the same way again without
-        // asking the API. Re-raised rather than answered with [], because an
-        // empty catalog is a VALUE and callers would cache it; the whole point
-        // is that a failure produces no value at all.
+        // Inside a failed fetch's window nothing is asked. A catalog held
+        // keeps serving, deciding no miss (CACHE-2). With none, fail the same
+        // way again:
+        // re-raised rather than answered with [], because an empty catalog is
+        // a VALUE and callers would cache it; the whole point is that a
+        // failure produces no value at all.
         if (isset($this->translationFetchFailures[$memoryKey])
             && $this->currentTime() < $this->translationFetchFailures[$memoryKey]['until']) {
+            if ($held !== null) {
+                return $this->serveHeldCatalog($memoryKey, $held, false);
+            }
+
             $this->unavailableCatalogs[$memoryKey] = true;
             throw new LangsysException(sprintf(
                 'Translations fetch for %s failed recently; retrying after its backoff window',
@@ -1252,11 +1238,13 @@ class Client
             ));
         }
 
-        $this->logger->debug('Translations cache miss', ['locale' => $locale]);
+        $this->logger->debug($held !== null ? 'Translations due for refresh' : 'Translations cache miss', ['locale' => $locale]);
 
-        // Fetch from API
+        // Ask the API. A catalog held whole is named by its ETag (CACHE-3);
+        // with none held nothing is named, since a 304 would leave nothing
+        // to render.
         try {
-            $translations = $this->translations->getTranslationMap($locale);
+            $answer = $this->translations->getCatalog($locale, $held !== null ? $held['etag'] : null);
         } catch (\Throwable $e) {
             $failures = isset($this->translationFetchFailures[$memoryKey])
                 ? $this->translationFetchFailures[$memoryKey]['failures'] + 1
@@ -1265,21 +1253,236 @@ class Client
                 'failures' => $failures,
                 'until' => $this->currentTime() + $this->backoffDelay($failures),
             ];
+
+            // The failure replaces nothing: what is held keeps serving. A
+            // warning, because the transport logs only the failures it sees,
+            // and an answer that is not a catalog is not one of them.
+            if ($held !== null) {
+                $this->logger->warning('Translations refresh failed; the catalog held keeps serving', [
+                    'locale' => $locale,
+                    'error' => $e->getMessage(),
+                ]);
+                return $this->serveHeldCatalog($memoryKey, $held, false);
+            }
+
             $this->unavailableCatalogs[$memoryKey] = true;
             throw $e;
         }
 
+        // A 304 is a fetch that succeeded, as a catalog is.
         unset($this->translationFetchFailures[$memoryKey]);
         $this->liveCatalogs[$memoryKey] = true;
         unset($this->unavailableCatalogs[$memoryKey]);
 
-        // Store in both caches
+        $translations = $answer['not_modified'] ? $held['catalog'] : $answer['catalog'];
+
+        // Store in both caches.
         if ($useCache) {
-            $this->cache->set($cacheKey, $translations);
+            $this->storeCatalog($cacheKey, $answer['etag'], (int) $this->currentTime(), $translations);
         }
         $this->translationsMemoryCache[$memoryKey] = $translations;
 
         return $translations;
+    }
+
+    /**
+     * Cache key of a locale's catalog and its ETag (CACHE-1, CACHE-3): the
+     * project, the locale and the request inputs that change the answer,
+     * which are the capabilities every read sends. An ETag is only ever sent
+     * for the catalog it is stored with.
+     *
+     * @param string $locale Normalized locale
+     * @return string
+     */
+    protected function catalogCacheKey($locale)
+    {
+        return 'catalog_' . $this->config->getProjectId() . '_' . $locale . '_' . HttpClient::CAPABILITIES;
+    }
+
+    /**
+     * The catalog the persistent cache holds whole, with its ETag and the
+     * time it was fetched, or null.
+     *
+     * An entry of any other shape is a miss, not a hit, and is removed. This
+     * cache is shared by every request on the host and, on Redis, by the
+     * fleet, so it sees truncated writes and key collisions. A value that is
+     * not a catalog would raise a TypeError out of translate(), a 500 on a
+     * customer page, and left in place it would be met again on every call.
+     * An ETag with no catalog beside it is never sent either: the 304 it
+     * earns would leave nothing to render.
+     *
+     * @param string $cacheKey
+     * @param string $locale
+     * @return array{etag: string|null, fetched_at: int, catalog: array}|null
+     */
+    protected function heldCatalog($cacheKey, $locale)
+    {
+        $entry = $this->cache->get($cacheKey);
+
+        if ($entry === null) {
+            return null;
+        }
+
+        if (is_array($entry)
+            && isset($entry['catalog'], $entry['fetched_at'])
+            && $this->isCatalogShape($entry['catalog'])
+            && is_int($entry['fetched_at'])) {
+            return [
+                'etag' => isset($entry['etag']) ? $entry['etag'] : null,
+                'fetched_at' => $entry['fetched_at'],
+                'catalog' => $entry['catalog'],
+            ];
+        }
+
+        $this->logger->warning('Discarding malformed translations cache entry', [
+            'locale' => $locale,
+            'cache_key' => $cacheKey,
+            'type' => gettype($entry),
+        ]);
+        $this->cache->delete($cacheKey);
+
+        return null;
+    }
+
+    /**
+     * Write a catalog to the persistent cache: one entry holding the catalog,
+     * its ETag and the time it was fetched, written whole so the ETag is never
+     * beside another catalog. It holds no write decision (GATE-4).
+     *
+     * The entry is kept for its freshness and CATALOG_HOLD past it. A catalog
+     * that never goes stale is written with no lifetime of ours: the cache's
+     * own applies, since what 0 means is each cache's to say.
+     *
+     * @param string $cacheKey
+     * @param string|null $etag
+     * @param int $fetchedAt 0 for a catalog that is due at once
+     * @param array $catalog
+     * @return void
+     */
+    protected function storeCatalog($cacheKey, $etag, $fetchedAt, array $catalog)
+    {
+        $freshFor = $this->catalogFreshness();
+        $entry = [
+            'etag' => $etag,
+            'fetched_at' => $fetchedAt,
+            'catalog' => $catalog,
+        ];
+
+        if ($freshFor > 0) {
+            $this->cache->set($cacheKey, $entry, $freshFor + self::CATALOG_HOLD);
+        } else {
+            $this->cache->set($cacheKey, $entry);
+        }
+    }
+
+    /**
+     * Mark a locale's catalog as due, after a write that may have changed it.
+     *
+     * The catalog held stays in the persistent cache with its ETag, so the
+     * next read asks the API about it: a write that changed the catalog is
+     * answered in full, one that changed nothing with a 304, and if that read
+     * fails the catalog held keeps serving (CACHE-2). The request's own copy
+     * is dropped, so a later read in it asks too.
+     *
+     * @param string $locale
+     * @return void
+     */
+    protected function markCatalogDue($locale)
+    {
+        $locale = LocaleDetector::normalize($locale);
+        unset($this->translationsMemoryCache[$locale]);
+
+        // The mark is the cache's work, and what was registered stands
+        // whether or not the cache does it: a cache that fails leaves the
+        // catalog held fresh until its freshness ends.
+        try {
+            $cacheKey = $this->catalogCacheKey($locale);
+            $held = $this->heldCatalog($cacheKey, $locale);
+
+            if ($held !== null) {
+                $this->storeCatalog($cacheKey, $held['etag'], 0, $held['catalog']);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning('The cached catalog could not be marked due for refresh', [
+                'locale' => $locale,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Whether a held catalog is inside its freshness, counted from its last
+     * fetch or 304. One marked due, its time 0, is never fresh.
+     *
+     * @param array $held
+     * @return bool
+     */
+    protected function isFresh(array $held)
+    {
+        $freshFor = $this->catalogFreshness();
+
+        return $held['fetched_at'] > 0
+            && ($freshFor <= 0 || $this->currentTime() - $held['fetched_at'] < $freshFor);
+    }
+
+    /**
+     * How long a catalog stays fresh, in seconds; 0 for a catalog that never
+     * goes stale. The cache driver's own default lifetime when it states one,
+     * as the built-in drivers do, else the configured `cache_ttl`.
+     *
+     * @return int
+     */
+    protected function catalogFreshness()
+    {
+        return method_exists($this->cache, 'getDefaultTtl')
+            ? (int) $this->cache->getDefaultTtl()
+            : (int) $this->config->getCacheTtl();
+    }
+
+    /**
+     * Serve the catalog the persistent cache holds for this request.
+     *
+     * A fresh one is the catalog as the API has it, and decides misses. One
+     * served because its refresh failed renders what it holds and decides
+     * none (WIRE-4): the locale stays marked as one whose catalog could not
+     * be read, so nothing is queued against it and the flush says so.
+     *
+     * @param string $memoryKey
+     * @param array $held
+     * @param bool $fresh False when it serves in place of a refresh that failed
+     * @return array
+     */
+    protected function serveHeldCatalog($memoryKey, array $held, $fresh)
+    {
+        $this->translationsMemoryCache[$memoryKey] = $held['catalog'];
+        $this->liveCatalogs[$memoryKey] = true;
+
+        if ($fresh) {
+            unset($this->unavailableCatalogs[$memoryKey]);
+        } else {
+            $this->unavailableCatalogs[$memoryKey] = true;
+        }
+
+        $this->logger->debug('Translations cache hit', [
+            'locale' => $memoryKey,
+            'source' => $fresh ? 'persistent' : 'held',
+        ]);
+
+        return $held['catalog'];
+    }
+
+    /**
+     * Whether a miss against a locale's catalog may be queued: not while the
+     * catalog could not be read or refreshed in this request, since a miss
+     * against it is not known to be one (WIRE-4).
+     *
+     * @param string|null $locale The locale the miss was read in; null when
+     *                            the caller names none
+     * @return bool
+     */
+    protected function decidesMisses($locale)
+    {
+        return $locale === null || !isset($this->unavailableCatalogs[LocaleDetector::normalize($locale)]);
     }
 
     /**
@@ -1804,7 +2007,7 @@ class Client
         // nothing, except a declared value's sentence the last sync did not
         // see (FRM-7).
         if (!$fromCall || $this->runtimeRegistration || ($template !== null && $this->templateSynced($template, $phrase, $categoryTranslations))) {
-            $this->queuePhraseForRegistration($phrase, $category, $previousCategory);
+            $this->queuePhraseForRegistration($phrase, $category, $previousCategory, $locale);
         }
 
         // A translation under the phrase's earlier key renders it, while only
@@ -2283,7 +2486,7 @@ class Client
         // the template was before; until it is translated there, the previous
         // category's translation renders (MOVE-3, MOVE-4).
         if (!$listed && $this->runtimeRegistration) {
-            $this->queuePhraseForRegistration($entry->getTemplate(), $category, $previousCategory);
+            $this->queuePhraseForRegistration($entry->getTemplate(), $category, $previousCategory, $locale);
         }
 
         if ($translation === null) {
@@ -2325,7 +2528,7 @@ class Client
         $found = $this->lookupMessageTemplate($message->getTemplate(), $category, $locale, $previousCategory);
 
         if ($found !== null && !$found[0] && $this->runtimeRegistration) {
-            $this->queuePhraseForRegistration($message->getTemplate(), $category, $previousCategory);
+            $this->queuePhraseForRegistration($message->getTemplate(), $category, $previousCategory, $locale);
         }
 
         if ($found !== null) {
@@ -2642,9 +2845,8 @@ class Client
             $this->registerPhrases($newPhrases);
             $result['synced'] = true;
 
-            // Invalidate cache and fetch fresh translations. clearCache()
-            // normalises the locale, so es-ES clears the es-es entry.
-            $this->clearCache($locale);
+            // The catalog held is due, and the answer is read fresh.
+            $this->markCatalogDue($locale);
             $result['translations'] = $this->getTranslations($locale, false);
         }
 
@@ -2665,8 +2867,7 @@ class Client
             // Clear in-memory cache for this locale
             unset($this->translationsMemoryCache[$locale]);
 
-            $cacheKey = 'translations_' . $this->config->getProjectId() . '_' . $locale;
-            return $this->cache->delete($cacheKey);
+            return $this->cache->delete($this->catalogCacheKey($locale));
         }
 
         // Clear all in-memory cache
@@ -3407,7 +3608,7 @@ class Client
 
         if ($blockTranslations === null) {
             // Content block doesn't exist - queue for registration
-            $this->queueContentBlockForRegistration($html, $category, $customId, $phrases, $previousCategory);
+            $this->queueContentBlockForRegistration($html, $category, $customId, $phrases, $previousCategory, $locale);
 
             // No translations yet, but the block still HAS an identity, and
             // stamping it is most valuable here: this is the block a later
@@ -3783,7 +3984,7 @@ class Client
                     $unit = $parser->fragmentUnit($html);
                     $phrases = $unit['tokens'];
                     if ($phrases !== [] && !($unit['markers'] !== null && ($unit['markers']->markerOnly($phrases) || $unit['markers']->unnamedWithin()))) {
-                        $this->queueContentBlockForRegistration($html, $category, $customId, $phrases, $previousCategory);
+                        $this->queueContentBlockForRegistration($html, $category, $customId, $phrases, $previousCategory, $locale);
                     }
                 }
             } catch (\Throwable $e) {
@@ -4232,12 +4433,16 @@ class Client
      * @param string|null $category
      * @param string|null $previousCategory The category it moved from (MOVE-1);
      *                                      never part of the queue's key (MOVE-2)
+     * @param string|null $locale The locale whose catalog the phrase was
+     *                            missed in; nothing is queued against one
+     *                            that could not be read or refreshed
      * @return void
      */
-    public function queuePhraseForRegistration($phrase, $category, $previousCategory = null)
+    public function queuePhraseForRegistration($phrase, $category, $previousCategory = null, $locale = null)
     {
-        // Nothing could ever send it (WIRE-4).
-        if (!$this->isConfigured()) {
+        // Nothing could ever send it, or the miss is not known to be one
+        // (WIRE-4).
+        if (!$this->isConfigured() || !$this->decidesMisses($locale)) {
             return;
         }
 
@@ -4355,12 +4560,16 @@ class Client
      * @param array $phrases
      * @param string|null $previousCategory The category it moved from (MOVE-1);
      *                                      never part of its id (MOVE-2)
+     * @param string|null $locale The locale whose catalog the block was
+     *                            missed in; nothing is queued against one
+     *                            that could not be read or refreshed
      * @return void
      */
-    public function queueContentBlockForRegistration($html, $category, $customId, array $phrases, $previousCategory = null)
+    public function queueContentBlockForRegistration($html, $category, $customId, array $phrases, $previousCategory = null, $locale = null)
     {
-        // Nothing could ever send it (WIRE-4).
-        if (!$this->isConfigured()) {
+        // Nothing could ever send it, or the miss is not known to be one
+        // (WIRE-4).
+        if (!$this->isConfigured() || !$this->decidesMisses($locale)) {
             return;
         }
 
@@ -4630,7 +4839,8 @@ class Client
             $this->noteSendFailure();
         }
 
-        // Clear translation cache if we registered anything
+        // What was registered may have changed the catalog: the one held is
+        // due.
         if ($result['phrases'] > 0 || $result['content_blocks'] > 0) {
             $this->logger->info('Pending registrations flushed', [
                 'phrases' => $result['phrases'],
@@ -4640,10 +4850,10 @@ class Client
             try {
                 $locale = $this->getLocale();
                 if ($locale !== null) {
-                    $this->clearCache($locale);
+                    $this->markCatalogDue($locale);
                 }
             } catch (\Throwable $e) {
-                // Ignore cache clear errors
+                // A locale that cannot be resolved costs nothing but the mark.
             }
         }
 

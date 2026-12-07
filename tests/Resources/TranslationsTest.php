@@ -128,6 +128,125 @@ class TranslationsTest extends TestCase
         $this->assertSame([], $this->translations->getTranslationMap('es-es'));
     }
 
+    /**
+     * CACHE-3: the catalog comes back with the ETag it arrived with, and the
+     * read is the flat catalog read, with nothing named when nothing is held.
+     */
+    public function testGetCatalogAnswersTheCatalogAndItsETag()
+    {
+        $this->http->serveCatalog(['UI' => ['Home' => 'Inicio']], 'W/"one"');
+
+        $this->assertSame(
+            ['not_modified' => false, 'catalog' => ['UI' => ['Home' => 'Inicio']], 'etag' => 'W/"one"'],
+            $this->translations->getCatalog('es_ES')
+        );
+        $this->assertSame(
+            ['method' => 'GET', 'endpoint' => 'translations', 'params' => ['project_id' => 'test-project-id', 'locale' => 'es-es', 'format' => 'flat']],
+            $this->http->getLastRequest()
+        );
+    }
+
+    public function testGetCatalogAnswersNoETagWhenTheApiSendsNone()
+    {
+        $this->http->serveCatalog(['UI' => ['Home' => 'Inicio']], null);
+
+        $this->assertSame(
+            ['not_modified' => false, 'catalog' => ['UI' => ['Home' => 'Inicio']], 'etag' => null],
+            $this->translations->getCatalog('es-es', 'W/"held"')
+        );
+        $this->assertSame('W/"held"', $this->http->getLastRequest()['if_none_match'], 'control: the held ETag was named');
+    }
+
+    public function testGetCatalogReadsANotModifiedAnswer()
+    {
+        $this->http->serveCatalog(['UI' => ['Home' => 'Inicio']], 'W/"one"');
+
+        $this->assertSame(
+            ['not_modified' => true, 'catalog' => null, 'etag' => 'W/"one"'],
+            $this->translations->getCatalog('es-es', 'W/"one"')
+        );
+        $this->assertSame('W/"one"', $this->http->getLastRequest()['if_none_match']);
+    }
+
+    /**
+     * A 304 to a read that named nothing keeps no catalog: it is refused, as
+     * an answer that is not a catalog is.
+     *
+     * @dataProvider namesNothingProvider
+     */
+    public function testGetCatalogRefusesANotModifiedAnswerToAReadThatNamedNothing($etag)
+    {
+        $this->http->answerWith('GET', 'translations', function () {
+            return ['status' => 304, 'headers' => ['ETag' => 'W/"one"'], 'data' => []];
+        });
+
+        $this->expectException(LangsysException::class);
+        $this->expectExceptionMessage('named no catalog');
+        $this->translations->getCatalog('es-es', $etag);
+    }
+
+    public function namesNothingProvider()
+    {
+        return [
+            'no ETag' => [null],
+            'a value that is not one, which is never sent' => ["W/\"one\"\r\nX-Injected: 1"],
+        ];
+    }
+
+    /**
+     * Only a value that can be sent back, and stored by any cache, is kept as
+     * the catalog's ETag.
+     *
+     * @dataProvider notAnETagProvider
+     */
+    public function testGetCatalogKeepsNoETagThatCouldNotBeSentBack($etag)
+    {
+        $this->http->answerWith('GET', 'translations', function () use ($etag) {
+            return ['status' => 200, 'headers' => ['ETag' => $etag], 'data' => ['data' => ['UI' => ['Home' => 'Inicio']]]];
+        });
+
+        $answer = $this->translations->getCatalog('es-es');
+
+        $this->assertNull($answer['etag']);
+        $this->assertSame(['UI' => ['Home' => 'Inicio']], $answer['catalog'], 'the catalog is still answered');
+    }
+
+    public function notAnETagProvider()
+    {
+        return [
+            'longer than any ETag' => [str_repeat('a', 1025)],
+            'a byte outside ASCII' => ["W/\"caf\xE9\""],
+            'a space' => ['W/"a b"'],
+        ];
+    }
+
+    /**
+     * An answer that is not a catalog is refused whatever its ETag, so it is
+     * never cached as one.
+     *
+     * @dataProvider notACatalogProvider
+     */
+    public function testGetCatalogRefusesAnAnswerThatIsNotACatalog($data)
+    {
+        $this->http->answerWith('GET', 'translations', function () use ($data) {
+            return ['status' => 200, 'headers' => ['ETag' => 'W/"one"'], 'data' => $data];
+        });
+
+        $this->expectException(LangsysException::class);
+        $this->translations->getCatalog('es-es');
+    }
+
+    public function notACatalogProvider()
+    {
+        return [
+            'no data key' => [['status' => true]],
+            'an empty body' => [[]],
+            'data is null' => [['data' => null]],
+            'data is text' => [['data' => 'not a map']],
+            'a category that is not a map' => [['data' => ['UI' => 'Inicio']]],
+        ];
+    }
+
     public function testGetAllPhrases()
     {
         $response = [

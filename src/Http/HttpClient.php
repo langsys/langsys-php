@@ -27,9 +27,30 @@ class HttpClient
     protected $logger;
 
     /**
+     * What every request sends in `X-Langsys-Capabilities`. It changes the
+     * catalog the API answers, so a cached catalog is keyed by it.
+     */
+    const CAPABILITIES = 'icu';
+
+    /**
      * @var int
      */
     protected $timeout = 30;
+
+    /**
+     * The ETag the conditional read in progress sends as `If-None-Match`.
+     *
+     * @var string|null
+     */
+    protected $ifNoneMatch = null;
+
+    /**
+     * The status and response headers of the last answer request() read,
+     * header names lower-cased.
+     *
+     * @var array|null
+     */
+    protected $lastAnswer = null;
 
     /**
      * Create a new HttpClient instance.
@@ -69,6 +90,63 @@ class HttpClient
     {
         $url = $this->buildUrl($endpoint, $params);
         return $this->request('GET', $url);
+    }
+
+    /**
+     * Make a GET request that may be answered `304 Not Modified`.
+     *
+     * Sends $etag, when it is one, as `If-None-Match`, byte for byte, and
+     * answers the status and the response headers beside the decoded body. A
+     * 304 has no body, so its `data` is empty.
+     *
+     * The read goes through get(), so a client that replaces get() - a test
+     * double, an app's own transport - answers here as a plain 200 with no
+     * headers: an answer that carries nothing to revalidate.
+     *
+     * @param string $endpoint
+     * @param array $params
+     * @param string|null $etag The ETag that came with the answer the caller holds
+     * @return array{status: int, headers: array<string, string>, data: array}
+     * @throws ApiException
+     * @throws AuthenticationException
+     * @throws ValidationException
+     */
+    public function getConditional($endpoint, array $params = [], $etag = null)
+    {
+        $this->ifNoneMatch = self::isEntityTag($etag) ? $etag : null;
+        $this->lastAnswer = null;
+
+        try {
+            $data = $this->get($endpoint, $params);
+            $answer = $this->lastAnswer;
+        } finally {
+            $this->ifNoneMatch = null;
+            $this->lastAnswer = null;
+        }
+
+        return [
+            'status' => $answer !== null ? $answer['status'] : 200,
+            'headers' => $answer !== null ? $answer['headers'] : [],
+            'data' => $data,
+        ];
+    }
+
+    /**
+     * Whether a value can be kept and sent back as an ETag: visible ASCII
+     * only, and no longer than an ETag is. That leaves out a control
+     * character, which would end the header line, and a byte outside ASCII,
+     * which a cache that stores JSON cannot hold, so it would cost the
+     * catalog beside it its place in the cache. Nothing else is read out of
+     * it; the value is opaque.
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    public static function isEntityTag($value)
+    {
+        return is_string($value)
+            && strlen($value) <= 1024
+            && preg_match('/^[\x21-\x7E]+$/D', $value) === 1;
     }
 
     /**
@@ -122,7 +200,7 @@ class HttpClient
         $headers = [
             'Content-Type: application/json',
             'Accept: application/json',
-            'X-Langsys-Capabilities: icu',
+            'X-Langsys-Capabilities: ' . self::CAPABILITIES,
         ];
 
         if ($this->config->hasApiKey()) {
@@ -176,7 +254,19 @@ class HttpClient
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $this->getHeaders());
+        $headers = $this->getHeaders();
+        if ($method === 'GET' && $this->ifNoneMatch !== null) {
+            $headers[] = 'If-None-Match: ' . $this->ifNoneMatch;
+        }
+
+        $responseHeaders = [];
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $line) use (&$responseHeaders) {
+            $responseHeaders = self::withHeaderLine($responseHeaders, $line);
+
+            return strlen($line);
+        });
+
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
 
         if ($method === 'POST') {
@@ -224,6 +314,13 @@ class HttpClient
                 $errorContext['payload'] = $postBody;
             }
             $this->logger->error('API request error', $errorContext);
+        } elseif ($httpCode === 304 && $method === 'GET' && $this->ifNoneMatch !== null) {
+            $this->logger->info('API request not modified', [
+                'method' => $method,
+                'url' => $url,
+                'status_code' => $httpCode,
+                'duration_ms' => $durationMs,
+            ]);
         } elseif ($httpCode >= 300) {
             $this->logger->warning('API request redirect', [
                 'method' => $method,
@@ -240,7 +337,33 @@ class HttpClient
             ]);
         }
 
+        $this->lastAnswer = ['status' => (int) $httpCode, 'headers' => $responseHeaders];
+
         return $this->handleResponse($response, $httpCode);
+    }
+
+    /**
+     * The response headers read so far, with one more line of the response
+     * taken in. Names are lower-cased. A status line starts the headers again,
+     * so those kept are the final answer's own, not an interim `100
+     * Continue`'s.
+     *
+     * @param array<string, string> $headers
+     * @param string $line
+     * @return array<string, string>
+     */
+    protected static function withHeaderLine(array $headers, $line)
+    {
+        if (strncasecmp($line, 'HTTP/', 5) === 0) {
+            return [];
+        }
+
+        $colon = strpos($line, ':');
+        if ($colon !== false) {
+            $headers[strtolower(trim(substr($line, 0, $colon)))] = trim(substr($line, $colon + 1));
+        }
+
+        return $headers;
     }
 
     /**

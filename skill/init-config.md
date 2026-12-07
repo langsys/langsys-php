@@ -18,7 +18,7 @@ Build one `Client` per request, or one per worker that flushes and resets per re
 | `LANGSYS_API_URL` | `https://api.langsys.dev/api` | The API's base URL |
 | `LANGSYS_CACHE_DRIVER` | `file` | `file`, `redis` or `none` |
 | `LANGSYS_CACHE_PATH` | `langsys-cache` in the system temp directory | The file cache's directory |
-| `LANGSYS_CACHE_TTL` | `3600` | Seconds a cached catalog is kept |
+| `LANGSYS_CACHE_TTL` | `3600` | Seconds a cached catalog stays fresh |
 | `LANGSYS_BASE_URL` | the request's host | Makes relative URLs in registered blocks absolute |
 | `LANGSYS_LOG_PATH` | none | A JSON Lines log file |
 | `LANGSYS_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error` |
@@ -36,7 +36,7 @@ Each option overrides its variable where it has one.
 | `api_url` | `LANGSYS_API_URL` | The API's base URL |
 | `cache_driver` | `LANGSYS_CACHE_DRIVER` | `file`, `redis` or `none` |
 | `cache_path` | `LANGSYS_CACHE_PATH` | The file cache's directory |
-| `cache_ttl` | `LANGSYS_CACHE_TTL` | Seconds a cached catalog is kept |
+| `cache_ttl` | `LANGSYS_CACHE_TTL` | Seconds a cached catalog stays fresh |
 | `cache` | none | A `CacheInterface` to use instead of the driver ([catalog.md](./catalog.md)) |
 | `redis` | `[]` | `host`, `port`, `password`, `database`, `timeout`, `prefix` for the `redis` driver |
 | `cache_clear` | `false` | Clear the whole cache when the `Client` is built: a deploy step's option, not the app's ([catalog.md](./catalog.md)) |

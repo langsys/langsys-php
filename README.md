@@ -83,7 +83,7 @@ Set these environment variables to configure the SDK:
 | `LANGSYS_API_URL` | No | `https://api.langsys.dev/api` | API base URL |
 | `LANGSYS_CACHE_DRIVER` | No | `file` | Cache driver: `file`, `redis`, or `none` |
 | `LANGSYS_CACHE_PATH` | No | `langsys-cache` in the system temp dir | Directory for file cache |
-| `LANGSYS_CACHE_TTL` | No | `3600` | Cache TTL in seconds |
+| `LANGSYS_CACHE_TTL` | No | `3600` | Seconds a cached catalog stays fresh. `0`: it never goes stale |
 | `LANGSYS_BASE_URL` | No | Auto-detect | Base URL for resolving relative URLs in content blocks |
 | `LANGSYS_LOG_PATH` | No | - | Path to log file (without it, warnings and errors go to PHP's error log) |
 | `LANGSYS_LOG_LEVEL` | No | `info` | Minimum log level: `debug`, `info`, `warning`, `error` |
@@ -855,7 +855,7 @@ will send.
 | `reason` | Meaning |
 |---|---|
 | `not_write_enabled` | This request may not write; the queue is dropped. |
-| `catalog_unavailable` | The catalog could not be read, so no miss could be decided and nothing was queued. |
+| `catalog_unavailable` | The catalog could not be read, or a cached one could not be refreshed, so no miss could be decided and nothing was queued. |
 | `backing_off` | Waiting after a failed send; the queue is kept. |
 | `decision_unavailable` | Whether this request may write could not be read; the queue is kept. |
 | `send_failed` | The API refused or never received the batch; the queue is kept. |
@@ -1151,6 +1151,43 @@ $client = new Client(null, null, [
 ]);
 ```
 
+### Freshness and revalidation
+
+A cached catalog is fresh for `cache_ttl` seconds (or the lifetime you give a `FileCache` or
+`RedisCache` you build yourself), and a fresh catalog is served without asking the API.
+
+After that it is due for refresh, and stays in the cache for seven more days. The next
+request asks the API whether it changed, sending the `ETag` the catalog arrived with in
+`If-None-Match`:
+
+- `304 Not Modified`: nothing changed. No catalog is downloaded, and the one held is fresh
+  again for its whole lifetime.
+- `200`: the catalog changed. The new one replaces it, with its own ETag.
+- The request fails (the API is unreachable, answers an error or something that is not a
+  catalog, or refuses the key): the catalog held keeps serving and a warning is logged. It
+  renders what it holds and decides no miss, so nothing is queued for registration against
+  it and the flush reports `catalog_unavailable`. A `Client` tries the refresh again after
+  3 seconds, doubling to 5 minutes; under PHP-FPM, where each request builds its own
+  `Client`, every request asks a failing API once.
+
+Registering what a request queued makes the catalog due at once. After the flush at the end
+of a request registers phrases or content blocks, the catalog held for the request's locale
+stays in the cache with its ETag, and the next request asks the API about it whatever its
+age: the catalog with the new items arrives in full, or a `304` when nothing changed. A
+`sync()` that registered does the same for the locale it was given. A registration you make
+yourself (`registerPhrases()`, `registerContentBlock()`, `applySync()`,
+`importLegacyTranslations()`) leaves the cached catalog as it is: call `clearCache($locale)`
+after one when the next request must read its result.
+
+An ETag is sent only for the catalog it came with: the same project, locale and request
+capabilities. An API that sends no ETag is asked for the whole catalog each time it is due,
+and so is one whose ETag is not visible ASCII of at most 1024 bytes, which is not kept.
+
+A cache of your own (`CacheInterface`) is handed the entry's whole lifetime, `cache_ttl` plus
+seven days, as `set()`'s `$ttl`. Give it a `getDefaultTtl()` method to state a freshness
+other than `cache_ttl`. A freshness of 0 is a catalog that never goes stale: `set()` is then
+called with no `$ttl`, and the cache's own default lifetime applies.
+
 ### Cache Management
 
 ```php
@@ -1212,6 +1249,7 @@ Each log entry includes a `context` object with relevant data. Here are the cont
 |---------|-------|-------------------|
 | `API request starting` | debug | `method`, `url`, `request_body_size`* |
 | `API request completed` | info | `method`, `url`, `status_code`, `duration_ms` |
+| `API request not modified` | info | `method`, `url`, `status_code`, `duration_ms` (a `304` to a catalog revalidation) |
 | `API request redirect` | warning | `method`, `url`, `status_code`, `duration_ms` |
 | `API request error` | error | `method`, `url`, `status_code`, `duration_ms`, `response_body`**, `payload`*** |
 | `API request failed` | error | `method`, `url`, `error`, `errno`, `http_code`, `duration_ms`, `payload`*** |
@@ -1226,8 +1264,11 @@ Each log entry includes a `context` object with relevant data. Here are the cont
 |---------|-------|-------------------|
 | `Cache hit` | debug | `key` |
 | `Cache miss` | debug | `key`, `reason` (`not_found`; for the file cache also `expired`, `read_error`, `invalid_data`) |
-| `Translations cache hit` | debug | `locale`, `source` (`memory` or `persistent`) |
+| `Translations cache hit` | debug | `locale`, `source` (`memory`, `persistent`, or `held` for a catalog due for refresh that keeps serving after its refresh failed) |
 | `Translations cache miss` | debug | `locale` |
+| `Translations due for refresh` | debug | `locale` |
+| `Translations refresh failed; the catalog held keeps serving` | warning | `locale`, `error` |
+| `The cached catalog could not be marked due for refresh` | warning | `locale`, `error` |
 | `Cache set` | debug | `key`, `ttl` |
 | `Cache delete` | debug | `key`, `success` |
 | `Cache cleared` | debug | `files_removed` (file cache) or `keys_removed` (Redis) |
@@ -1261,7 +1302,7 @@ Logs are written in JSON Lines format, one entry per line:
 
 ```json
 {"timestamp":"2025-01-15T10:30:45.123456Z","level":"info","message":"API request completed","context":{"method":"GET","url":"https://api.langsys.dev/api/translations","status_code":200,"duration_ms":142.5}}
-{"timestamp":"2025-01-15T10:30:45.125000Z","level":"debug","message":"Cache set","context":{"key":"translations_proj123_es-es","ttl":3600}}
+{"timestamp":"2025-01-15T10:30:45.125000Z","level":"debug","message":"Cache set","context":{"key":"catalog_proj123_es-es_icu","ttl":608400}}
 {"timestamp":"2025-01-15T10:30:46.000000Z","level":"error","message":"API request error","context":{"method":"POST","url":"https://api.langsys.dev/api/translatable-items","status_code":500,"duration_ms":89.2,"response_body":"{\"error\":\"Internal Server Error\",\"message\":\"Database connection failed\"}"}}
 {"timestamp":"2025-01-15T10:30:47.000000Z","level":"error","message":"API request failed","context":{"method":"POST","url":"https://api.langsys.dev/api/translatable-items","error":"Operation timed out after 30001 milliseconds","errno":28,"http_code":0,"duration_ms":30001.5}}
 ```
@@ -1470,8 +1511,8 @@ echo $client->translate('checkout.submit'); // looks up "Place order" in your fi
 - **A key's number params print as plain digits**, as Laravel and the other frameworks
   print them: `translate('footer.copyright', null, null, null, ['year' => 2026])` on
   `© :year` shows `© 2026` in every locale, `#` in a plural included, and the plural still
-  selects by the number. A call that is not a key hit formats numbers for the locale
-  (`© 2,026` in English), as always.
+  selects by the number. A count passed as text (`'1234'`) is printed as written. A call
+  that is not a key hit formats numbers for the locale (`© 2,026` in English), as always.
 - **Plurals are converted by the file's format**: `laravel`, `vue-i18n`, `i18next` or
   `plain`. The frameworks read the same characters differently (`car | cars` is a
   plural in vue-i18n and plain text in Laravel), so each file says which one wrote it.

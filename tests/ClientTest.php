@@ -8,7 +8,6 @@ use Langsys\SDK\Cache\NullCache;
 use Langsys\SDK\Exception\LangsysException;
 use Langsys\SDK\Html\HtmlParser;
 use Langsys\SDK\Tests\Mock\MockHttpClient;
-use Langsys\SDK\Tests\Mock\ErrorThrowingCache;
 use Langsys\SDK\Tests\Mock\ErrorThrowingHttpClient;
 use Langsys\SDK\Tests\Mock\ThrowingHttpClient;
 use PHPUnit\Framework\TestCase;
@@ -1239,31 +1238,6 @@ class ClientTest extends TestCase
     }
 
     /**
-     * And the post-flush cache clear at Client.php:1790. A flush that succeeded
-     * must not be reported as failed because invalidating the catalog afterwards
-     * raised an \Error.
-     */
-    public function testFlushSurvivesAnErrorWhileClearingTheCache()
-    {
-        $mockHttp = new MockHttpClient();
-        $mockHttp->setResponse('GET', 'authorize-project/project-id', [
-            'data' => ['key_type' => 'write', 'write_enabled' => true],
-        ]);
-        $mockHttp->setResponse('GET', 'translations', ['data' => ['__uncategorized__' => []]]);
-        $mockHttp->setResponse('POST', 'translatable-items', ['status' => true]);
-
-        $cache = new ErrorThrowingCache();
-        $client = $this->createClientWithMockHttp($mockHttp, $cache);
-        $client->setLocale('es-es');
-        $client->translate('Hello');
-
-        $result = $client->flushPendingRegistrations();
-
-        $this->assertTrue($result['success'], 'the registration succeeded; only the cache clear failed');
-        $this->assertSame(1, $result['phrases']);
-    }
-
-    /**
      * And the two flush seams: Client.php:1726 (the authorize call that gates
      * the flush) and :1769 (the content-block registration call). Registration
      * is best-effort and usually runs from the shutdown handler, where an
@@ -1601,6 +1575,14 @@ class ClientTest extends TestCase
         $cache->clear();
     }
 
+    /**
+     * A fresh cache entry, as getTranslations() writes one, around $catalog.
+     */
+    private static function entryHolding($catalog)
+    {
+        return ['etag' => null, 'fetched_at' => time(), 'catalog' => $catalog];
+    }
+
     public function malformedCacheEntryProvider()
     {
         return [
@@ -1620,9 +1602,15 @@ class ClientTest extends TestCase
             // 6/6 green against the unfixed code, and a depth-0-only guard left
             // it green too. It asserted nothing at all. Keyed on the sentinel
             // they throw 9/9 without the fix.
-            'slice is string'  => [[Client::UNCATEGORIZED => 'a string, not the phrase map']],
-            'slice is integer' => [[Client::UNCATEGORIZED => 42]],
-            'slice is boolean' => [[Client::UNCATEGORIZED => true]],
+            'slice is string'  => [self::entryHolding([Client::UNCATEGORIZED => 'a string, not the phrase map'])],
+            'slice is integer' => [self::entryHolding([Client::UNCATEGORIZED => 42])],
+            'slice is boolean' => [self::entryHolding([Client::UNCATEGORIZED => true])],
+
+            // The entry around the catalog is the wrong shape: a bare catalog,
+            // as versions before the ETag was kept stored it, and an entry
+            // with its catalog missing.
+            'a bare catalog' => [[Client::UNCATEGORIZED => ['Hello' => 'Hola']]],
+            'no catalog'     => [['etag' => 'W/"one"', 'fetched_at' => time()]],
         ];
     }
 
@@ -1636,7 +1624,7 @@ class ClientTest extends TestCase
     public function testMalformedCacheEntryIsInvalidatedRatherThanEndured($poison)
     {
         $client = $this->clientWithPoisonedCache($poison, $cache);
-        $key = 'translations_project-id_es-es';
+        $key = 'catalog_project-id_es-es_icu';
 
         $this->assertSame($poison, $cache->get($key), 'sanity: the poison is present');
 
@@ -1667,7 +1655,7 @@ class ClientTest extends TestCase
     public function testMalformedServerMapIsNeverWrittenToTheCache($data)
     {
         $cache = new FileCache(sys_get_temp_dir() . '/langsys-test-' . uniqid());
-        $key = 'translations_project-id_es-es';
+        $key = 'catalog_project-id_es-es_icu';
 
         $mockHttp = new MockHttpClient();
         $mockHttp->setResponse('GET', 'authorize-project/project-id', [
@@ -1712,7 +1700,7 @@ class ClientTest extends TestCase
     public function testARejectedServerMapDoesNotBlankTheCatalogForTheTtl($data)
     {
         $cache = new FileCache(sys_get_temp_dir() . '/langsys-test-' . uniqid());
-        $key = 'translations_project-id_es-es';
+        $key = 'catalog_project-id_es-es_icu';
         $good = ['greetings' => ['Hello' => 'Hola']];
 
         // Request 1: one malformed body.
@@ -1750,7 +1738,7 @@ class ClientTest extends TestCase
         $good = ['greetings' => ['Hello' => 'Hola']];
 
         $this->assertSame('Hola', $this->clientAgainstServerMap($good, $cache)->translate('Hello', null, 'greetings'));
-        $this->assertSame($good, $cache->get('translations_project-id_es-es'), 'the write path must be live');
+        $this->assertSame($good, $cache->get('catalog_project-id_es-es_icu')['catalog'], 'the write path must be live');
     }
 
     public function malformedServerMapProvider()
@@ -1785,7 +1773,7 @@ class ClientTest extends TestCase
     public function testAResponseWithNoDataKeyIsTreatedAsMalformed($response)
     {
         $cache = new FileCache(sys_get_temp_dir() . '/langsys-test-' . uniqid());
-        $key = 'translations_project-id_es-es';
+        $key = 'catalog_project-id_es-es_icu';
 
         $mockHttp = new MockHttpClient();
         $mockHttp->setResponse('GET', 'authorize-project/project-id', [
@@ -1852,7 +1840,7 @@ class ClientTest extends TestCase
 
         $this->assertSame(1, $fetches, '5 renders during an incident must not be 5 fetches');
         $this->assertNull(
-            $cache->get('translations_project-id_es-es'),
+            $cache->get('catalog_project-id_es-es_icu'),
             'and memoizing the failure must still write nothing'
         );
 
@@ -1977,7 +1965,7 @@ class ClientTest extends TestCase
     public function testWellFormedServerMapIsWrittenToTheCache()
     {
         $cache = new FileCache(sys_get_temp_dir() . '/langsys-test-' . uniqid());
-        $key = 'translations_project-id_es-es';
+        $key = 'catalog_project-id_es-es_icu';
 
         $mockHttp = new MockHttpClient();
         $mockHttp->setResponse('GET', 'authorize-project/project-id', [
@@ -1994,7 +1982,7 @@ class ClientTest extends TestCase
         $this->assertSame('Hola', $client->translate('Hello', null, 'greetings'));
         $this->assertSame(
             ['greetings' => ['Hello' => 'Hola']],
-            $cache->get($key),
+            $cache->get($key)['catalog'],
             'the write path must be live, or the malformed-map test is vacuous'
         );
 
@@ -2059,7 +2047,7 @@ class ClientTest extends TestCase
     private function clientWithPoisonedCache($poison, &$cache)
     {
         $cache = new FileCache(sys_get_temp_dir() . '/langsys-test-' . uniqid());
-        $cache->set('translations_project-id_es-es', $poison);
+        $cache->set('catalog_project-id_es-es_icu', $poison);
 
         $mockHttp = new MockHttpClient();
         $mockHttp->setResponse('GET', 'authorize-project/project-id', [

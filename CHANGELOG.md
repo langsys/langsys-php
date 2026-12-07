@@ -5,7 +5,65 @@ All notable changes to the Langsys PHP SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.3.0] - 2026-12-07
+
+### Added
+
+- **A cached catalog is revalidated instead of downloaded again** (spec 8.9.0, CACHE-3).
+  The API can answer a catalog with an `ETag`. The SDK keeps it beside the catalog, and when
+  the catalog is due for refresh it sends the ETag back in `If-None-Match`: the API answers
+  `304 Not Modified` with no body while nothing has changed, and the catalog held is fresh
+  again for its whole lifetime. A catalog that changed is answered in full and replaces the
+  one held. An ETag is only sent for the catalog it arrived with (the project, the locale and
+  the capabilities the read sends), and never when no catalog is held. An API that sends no
+  ETag is read exactly as before: the catalog is downloaded each time it is due. An ETag is
+  kept only when it is visible ASCII of at most 1024 bytes; a catalog that arrives with any
+  other is cached without one.
+- `Translations::getCatalog($locale, $etag = null)` reads the catalog with its ETag, or
+  learns that the one named is current. `HttpClient::getConditional()` is the request under
+  it: a GET that sends `If-None-Match` and answers the status and response headers beside the
+  body. A client that replaces `HttpClient::get()` answers it as a plain 200.
+- `FileCache::getDefaultTtl()` and `RedisCache::getDefaultTtl()`.
+
+### Changed
+
+- **The cache keeps a catalog for a week past its freshness.** A catalog is one cache entry,
+  `catalog_<project>_<locale>_icu`, holding the catalog, its ETag and when it was fetched.
+  It is fresh for the cache's lifetime, as before: `cache_ttl`, or the lifetime a `FileCache`
+  or `RedisCache` you build yourself is given. After that it is due, and it stays in the
+  cache for seven more days so it can be revalidated. A `cache_ttl` of 0 still means a
+  catalog that never goes stale. The entries earlier versions wrote
+  (`translations_<project>_<locale>`) are not read, so each catalog is fetched once after
+  upgrading. They are left in place for a process still on an earlier version, which keeps
+  using them on the same store, and they expire with the lifetime they were written with;
+  one written with no lifetime stays until the cache is cleared.
+- **A refresh that fails keeps serving the catalog held.** When a catalog is due and the API
+  can't be reached, answers an error or refuses the key, pages keep rendering the
+  translations held, where they fell back to source text once the entry had expired. Such
+  a catalog decides no miss: nothing is queued for registration against it, and the flush
+  reports `catalog_unavailable`, as for a catalog that could not be read at all. The failure
+  is logged as a warning, `Translations refresh failed; the catalog held keeps serving`. The
+  refresh is tried again after the failed fetch's backoff, which each `Client` keeps for
+  itself: under PHP-FPM, where every request builds its own, each request asks a failing
+  API once.
+- **A registration keeps the cached catalog.** After the flush at the end of a request
+  registers phrases or content blocks, the catalog held for the request's locale stays in
+  the cache with its ETag and is due at once, where it was deleted, and a `sync()` that
+  registered does the same for the locale it was given. The next request asks
+  the API about it: a registration that changed the catalog is answered in full, one that
+  changed nothing with a `304`, and if that read fails the catalog held keeps serving
+  instead of the page falling back to source text. A cache that fails while the catalog is
+  marked fails neither the flush nor the `sync()`: a warning is logged, `The cached catalog
+  could not be marked due for refresh`, and the catalog is served until its freshness ends.
+  `clearCache()` deletes, as before.
+- **A cache you implement yourself** (`CacheInterface`) is given the entry's whole lifetime,
+  `cache_ttl` plus seven days, as `set()`'s `$ttl`, and the catalog is fresh for `cache_ttl`.
+  If your cache was built with a lifetime of its own and ignores `$ttl`, set `cache_ttl` to
+  that lifetime, or add a `getDefaultTtl()` method that returns it. With a freshness of 0
+  `set()` is called with no `$ttl`, so the cache's own default lifetime applies.
+- `Client::queuePhraseForRegistration()` and `Client::queueContentBlockForRegistration()`
+  take the locale the miss was read in as a last, optional argument, and queue nothing
+  against a catalog that could not be read or refreshed.
 
 ### Fixed
 
@@ -14,9 +72,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `© 2 026` in French, because every number param was formatted with the locale's
   grouping, while Laravel, Rails, gettext, i18next and vue-i18n print it as is. A key hit
   now prints `© 2026` in every locale, its translation too, and `#` and `{n, number}`
-  likewise; a plural still selects by the number. A call that is not a key hit formats
-  numbers for the locale as before. `Interpolator::interpolate()` takes the same
-  behaviour as a fourth argument, `$plainNumbers`.
+  likewise; a plural still selects by the number. A count passed as text (`'1234'`) is
+  printed as written, and where ext-intl formats the phrase, what a translation quotes
+  with ICU's apostrophe (`'#'`, `'{'`) stays text. A call that is not a key hit formats
+  numbers for the locale as before.
+  `Interpolator::interpolate()` takes the same behaviour as a fourth argument,
+  `$plainNumbers`.
 - **The text after a `<plaintext>` start tag comes back as written, and none of it is
   read as markup.** A browser reads everything after the tag as text, to the end of the
   page, in the page and inside an svg `<foreignObject>`, `<desc>` or `<title>` or a MathML
@@ -697,6 +758,7 @@ First tagged release.
   instead. This cannot be detected at runtime; see README.
 
 [Unreleased]: https://github.com/langsys/langsys-php/compare/v2.2.2...HEAD
+[2.3.0]: https://github.com/langsys/langsys-php/compare/v2.2.2...v2.3.0
 [2.2.2]: https://github.com/langsys/langsys-php/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/langsys/langsys-php/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/langsys/langsys-php/compare/v2.1.0...v2.2.0

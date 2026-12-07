@@ -44,6 +44,17 @@ class FileCache implements CacheInterface
     }
 
     /**
+     * The lifetime an entry gets when it is set without one, in seconds; 0
+     * for no end. The Client reads it as how long a catalog stays fresh.
+     *
+     * @return int
+     */
+    public function getDefaultTtl()
+    {
+        return (int) $this->defaultTtl;
+    }
+
+    /**
      * {@inheritdoc}
      */
     public function get($key)
