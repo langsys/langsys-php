@@ -26,6 +26,11 @@ class MockHttpClient extends HttpClient
     protected $requests = [];
 
     /**
+     * @var callable[] Scripted answers keyed by "METHOD:endpoint"
+     */
+    protected $answers = [];
+
+    /**
      * Create a mock HTTP client.
      *
      * @param Config|null $config
@@ -67,6 +72,45 @@ class MockHttpClient extends HttpClient
     {
         $this->defaultResponses[strtoupper($method)] = $response;
         return $this;
+    }
+
+    /**
+     * Script the whole answer of an endpoint, status and headers included, as
+     * a conditional read sees it. $answer is given the recorded request, whose
+     * `if_none_match` is the ETag it named, and returns
+     * ['status' => int, 'headers' => [name => value], 'data' => array].
+     *
+     * @param string $method
+     * @param string $endpoint
+     * @param callable $answer
+     * @return $this
+     */
+    public function answerWith($method, $endpoint, callable $answer)
+    {
+        $this->answers[strtoupper($method) . ':' . $endpoint] = $answer;
+        return $this;
+    }
+
+    /**
+     * Answer a catalog read as the API does when it can revalidate: $catalog
+     * with $etag, or `304 Not Modified` to a read that names $etag.
+     *
+     * @param array $catalog
+     * @param string|null $etag Null for an API that sends no ETag
+     * @param array $headers More response headers, on either answer
+     * @return $this
+     */
+    public function serveCatalog(array $catalog, $etag, array $headers = [])
+    {
+        return $this->answerWith('GET', 'translations', function (array $request) use ($catalog, $etag, $headers) {
+            if ($etag !== null) {
+                $headers['ETag'] = $etag;
+            }
+
+            return $etag !== null && isset($request['if_none_match']) && $request['if_none_match'] === $etag
+                ? ['status' => 304, 'headers' => $headers, 'data' => []]
+                : ['status' => 200, 'headers' => $headers, 'data' => ['data' => $catalog]];
+        });
     }
 
     /**
@@ -112,11 +156,25 @@ class MockHttpClient extends HttpClient
      */
     public function get($endpoint, array $params = [])
     {
-        $this->requests[] = [
+        $request = [
             'method' => 'GET',
             'endpoint' => $endpoint,
             'params' => $params,
         ];
+        if ($this->ifNoneMatch !== null) {
+            $request['if_none_match'] = $this->ifNoneMatch;
+        }
+        $this->requests[] = $request;
+
+        if (isset($this->answers['GET:' . $endpoint])) {
+            $answer = call_user_func($this->answers['GET:' . $endpoint], $request);
+            $this->lastAnswer = [
+                'status' => $answer['status'],
+                'headers' => array_change_key_case($answer['headers'], CASE_LOWER),
+            ];
+
+            return $answer['data'];
+        }
 
         return $this->findResponse('GET', $endpoint);
     }

@@ -339,7 +339,7 @@ class UnconfiguredClientTest extends TestCase
     {
         $this->dir = sys_get_temp_dir() . '/langsys-unconfigured-' . bin2hex(random_bytes(4));
         $cache = new FileCache($this->dir);
-        $cache->set('translations_project-id_es-es', ['UI' => ['Hello' => 'Hola']]);
+        $cache->set('catalog_project-id_es-es_icu', ['etag' => null, 'fetched_at' => time(), 'catalog' => ['UI' => ['Hello' => 'Hola']]]);
 
         $client = $this->client(null, 'project-id', ['cache' => $cache]);
 

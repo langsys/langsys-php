@@ -98,8 +98,65 @@ class Translations
     {
         $this->logger->debug('Fetching translations', ['locale' => $locale]);
 
-        $response = $this->getFlat($locale);
+        return $this->catalogOf($this->getFlat($locale), $locale);
+    }
 
+    /**
+     * Read the catalog, or learn that the one the caller holds is current.
+     *
+     * $etag is the ETag that came with the catalog the caller holds whole; it
+     * is sent as `If-None-Match`, and the API answers `304 Not Modified`
+     * while that catalog is still the current one. With no $etag the catalog
+     * is always answered in full. An answer's own ETag comes back with it, or
+     * null when the API sent none: there is then nothing to revalidate.
+     *
+     * @param string $locale Locale code
+     * @param string|null $etag
+     * @return array{not_modified: bool, catalog: array|null, etag: string|null}
+     * @throws LangsysException When the answer is not a catalog, or is a 304 to a read that named none
+     */
+    public function getCatalog($locale, $etag = null)
+    {
+        $this->logger->debug('Fetching translations', ['locale' => $locale, 'revalidating' => $etag !== null]);
+
+        $etag = HttpClient::isEntityTag($etag) ? $etag : null;
+
+        $answer = $this->http->getConditional('translations', [
+            'project_id' => $this->projectId,
+            'locale' => LocaleDetector::normalize($locale),
+            'format' => 'flat',
+        ], $etag);
+
+        $current = isset($answer['headers']['etag']) && HttpClient::isEntityTag($answer['headers']['etag'])
+            ? $answer['headers']['etag']
+            : null;
+
+        if ($answer['status'] === 304) {
+            // Nothing was named, so there is no catalog this answer keeps.
+            if ($etag === null) {
+                throw new LangsysException(sprintf(
+                    'Translations request for %s was answered 304 Not Modified, but named no catalog',
+                    $locale
+                ));
+            }
+
+            return ['not_modified' => true, 'catalog' => null, 'etag' => $current !== null ? $current : $etag];
+        }
+
+        return ['not_modified' => false, 'catalog' => $this->catalogOf($answer['data'], $locale), 'etag' => $current];
+    }
+
+    /**
+     * The catalog map of a translations response, or an exception when the
+     * response holds none.
+     *
+     * @param mixed $response The decoded response
+     * @param string $locale
+     * @return array [category => [phrase => translation]]
+     * @throws LangsysException
+     */
+    protected function catalogOf($response, $locale)
+    {
         // A 2xx with no `data` key is FOREIGN, not an empty catalog: every
         // translations response goes through ApiResponse::resourceResponse(),
         // which assigns simpleResponse['data'] unconditionally, so an empty
@@ -110,7 +167,7 @@ class Translations
         //
         // array_key_exists, not isset: `{"data":null}` is also not a catalog,
         // and isset() cannot tell it from an absent key.
-        if (!array_key_exists('data', $response)) {
+        if (!is_array($response) || !array_key_exists('data', $response)) {
             throw new LangsysException(sprintf(
                 'Translations response for %s carried no data key',
                 $locale

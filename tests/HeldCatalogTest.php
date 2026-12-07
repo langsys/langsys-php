@@ -12,7 +12,9 @@ use PHPUnit\Framework\TestCase;
 /**
  * CACHE-2: a catalog already held keeps serving. A catalog in the persisted
  * cache renders on every read path while authorization is refused or the
- * API cannot be reached, and the failure never replaces it.
+ * API cannot be reached, and the failure never replaces it. That holds for a
+ * fresh catalog, which asks the API nothing, and for one due for refresh,
+ * whose refresh is refused.
  */
 class HeldCatalogTest extends TestCase
 {
@@ -36,19 +38,22 @@ class HeldCatalogTest extends TestCase
     public function refusalProvider()
     {
         return [
-            'authorization refused' => [new AuthenticationException('Invalid API key', 401)],
-            'API unreachable' => [new ApiException('Could not connect', 0)],
+            'authorization refused' => [new AuthenticationException('Invalid API key', 401), 0],
+            'API unreachable' => [new ApiException('Could not connect', 0), 0],
+            'authorization refused, the catalog due for refresh' => [new AuthenticationException('Invalid API key', 401), 86400],
+            'API unreachable, the catalog due for refresh' => [new ApiException('Could not connect', 0), 86400],
         ];
     }
 
     /**
      * @dataProvider refusalProvider
      */
-    public function testACachedCatalogKeepsServingWhenTheApiRefuses(\Exception $refusal): void
+    public function testACachedCatalogKeepsServingWhenTheApiRefuses(\Exception $refusal, $age): void
     {
         $catalog = ['UI' => ['Hello' => 'Hola', 'Read our {m0o}terms{m0c}' => 'Lee {m0o}los términos{m0c}']];
+        $held = ['etag' => 'W/"one"', 'fetched_at' => time() - $age, 'catalog' => $catalog];
         $cache = new FileCache($this->dir);
-        $cache->set('translations_project-id_es-es', $catalog, 3600);
+        $cache->set('catalog_project-id_es-es_icu', $held, 30 * 86400);
 
         $http = new class extends MockHttpClient {
             /** @var \Exception */
@@ -90,6 +95,7 @@ class HeldCatalogTest extends TestCase
         $this->assertStringContainsString('<p>Hola</p>', $client->translatePage('<html><body><p>Hello</p></body></html>', 'UI'));
 
         $this->assertNotSame([], $http->getRequests(), 'the API was asked and refused');
-        $this->assertSame($catalog, $cache->get('translations_project-id_es-es'), 'the failure never replaces what is held');
+        $this->assertSame($age > 0, in_array('translations', array_column($http->getRequests(), 'endpoint'), true), 'only a catalog due for refresh asks for it');
+        $this->assertSame($held, $cache->get('catalog_project-id_es-es_icu'), 'the failure never replaces what is held');
     }
 }

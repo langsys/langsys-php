@@ -352,17 +352,248 @@ class HttpClientTest extends TestCase
     }
 
     /**
+     * CACHE-3: a conditional catalog read answers its status and response
+     * headers beside the body, so the caller can keep the `ETag` that came
+     * with a catalog. Read off a real answer over a socket.
+     */
+    public function testAConditionalGetAnswersTheStatusAndHeadersBesideTheBody()
+    {
+        $answer = null;
+
+        $requests = $this->requestsReceivedBy(function ($base) use (&$answer) {
+            $answer = $this->httpAt($base)->getConditional('translations', ['locale' => 'es-es']);
+        }, 'catalog-etag-double.php');
+
+        $this->assertCount(1, $requests);
+        $this->assertArrayNotHasKey('if-none-match', $requests[0]['headers'], 'nothing is held, so nothing is named');
+        $this->assertSame(200, $answer['status']);
+        $this->assertSame('W/"0123456789abcdef0123456789abcdef"', $answer['headers']['etag']);
+        $this->assertSame('true', $answer['headers']['x-langsys-write-enabled']);
+        $this->assertSame(['UI' => ['Hello' => 'Hola']], $answer['data']['data']);
+    }
+
+    /**
+     * The ETag goes back byte for byte, `W/` prefix and quotes included, and a
+     * `304 Not Modified` is an answer: its status, its headers and no body.
+     */
+    public function testAConditionalGetSendsTheTagAsReceivedAndReadsANotModifiedAnswer()
+    {
+        $answer = null;
+        $tag = 'W/"0123456789abcdef0123456789abcdef"';
+
+        $requests = $this->requestsReceivedBy(function ($base) use (&$answer, $tag) {
+            $answer = $this->httpAt($base)->getConditional('translations', ['locale' => 'es-es'], $tag);
+        }, 'catalog-etag-double.php');
+
+        $this->assertSame($tag, $requests[0]['headers']['if-none-match']);
+        $this->assertSame('icu', $requests[0]['headers']['x-langsys-capabilities'], 'the request inputs are the catalog read\'s own');
+        $this->assertSame(304, $answer['status']);
+        $this->assertSame([], $answer['data']);
+        $this->assertSame($tag, $answer['headers']['etag']);
+        $this->assertSame('true', $answer['headers']['x-langsys-write-enabled']);
+    }
+
+    /**
+     * A 304 to a conditional read is the answer asked for, logged as one and
+     * not as a request that went wrong.
+     */
+    public function testANotModifiedAnswerIsLoggedAsInformation()
+    {
+        $logger = new \Langsys\SDK\Tests\Support\SpyLogger();
+
+        $this->requestsReceivedBy(function ($base) use ($logger) {
+            $this->httpAt($base, $logger)->getConditional('translations', [], 'W/"0123456789abcdef0123456789abcdef"');
+        }, 'catalog-etag-double.php');
+
+        $this->assertSame(['API request not modified'], $logger->messagesAt('info'));
+        $this->assertSame([], $logger->messagesAt('warning'));
+        $this->assertSame([], $logger->messagesAt('error'));
+    }
+
+    /**
+     * The ETag belongs to one read. A request after it, and one after a
+     * conditional read that failed, names nothing.
+     */
+    public function testTheTagIsSentOnItsOwnRequestOnly()
+    {
+        $requests = $this->requestsReceivedBy(function ($base) {
+            $http = $this->httpAt($base);
+            $http->getConditional('translations', [], 'W/"0123456789abcdef0123456789abcdef"');
+            $http->get('translations');
+
+            $failing = new class (new Config(['api_key' => 'test-api-key', 'project_id' => 'test-project-id', 'api_url' => $base])) extends HttpClient {
+                public $fail = true;
+
+                protected function handleResponse($response, $httpCode)
+                {
+                    if ($this->fail) {
+                        $this->fail = false;
+                        throw new \Langsys\SDK\Exception\ApiException('refused', 500);
+                    }
+
+                    return parent::handleResponse($response, $httpCode);
+                }
+            };
+
+            try {
+                $failing->getConditional('translations', [], 'W/"held"');
+                $this->fail('the conditional read must fail');
+            } catch (\Langsys\SDK\Exception\ApiException $e) {
+            }
+            $failing->get('translations');
+        }, 'catalog-etag-double.php');
+
+        $this->assertCount(4, $requests);
+        $this->assertArrayHasKey('if-none-match', $requests[0]['headers'], 'control: the conditional read names the ETag');
+        $this->assertArrayNotHasKey('if-none-match', $requests[1]['headers']);
+        $this->assertSame('W/"held"', $requests[2]['headers']['if-none-match']);
+        $this->assertArrayNotHasKey('if-none-match', $requests[3]['headers']);
+    }
+
+    /**
+     * A value that is not one header value is never sent: a held ETag comes
+     * from a cache other processes write to, and a line break in it would add
+     * a header of its own to the request.
+     *
+     * @dataProvider notATagProvider
+     */
+    public function testAValueThatIsNotOneHeaderValueIsNotSent($value)
+    {
+        $answer = null;
+
+        $requests = $this->requestsReceivedBy(function ($base) use (&$answer, $value) {
+            $answer = $this->httpAt($base)->getConditional('translations', [], $value);
+        }, 'catalog-etag-double.php');
+
+        $this->assertArrayNotHasKey('if-none-match', $requests[0]['headers']);
+        $this->assertArrayNotHasKey('x-injected', $requests[0]['headers']);
+        $this->assertSame(200, $answer['status'], 'the read is answered in full');
+    }
+
+    public function notATagProvider()
+    {
+        return [
+            'a line break' => ["W/\"a\"\r\nX-Injected: 1"],
+            'a bare newline' => ["W/\"a\"\nX-Injected: 1"],
+            'a newline at its end' => ["W/\"a\"\n"],
+            'a control character' => ["W/\"a\x00\""],
+            'a byte outside ASCII' => ["W/\"caf\xE9\""],
+            'a space' => ['W/"a b"'],
+            'empty' => [''],
+            'not a string' => [['W/"a"']],
+            'longer than any ETag' => [str_repeat('a', 1025)],
+        ];
+    }
+
+    /**
+     * A client that replaces get() - a test double, an app's own transport -
+     * answers a conditional read as a plain 200 with no headers: an answer
+     * with nothing to revalidate, so its caller fetches in full as before.
+     */
+    public function testAClientThatReplacesGetAnswersAConditionalReadAsAPlain200()
+    {
+        $http = new class (new Config(['api_key' => 'test-api-key', 'project_id' => 'test-project-id'])) extends HttpClient {
+            public function get($endpoint, array $params = [])
+            {
+                return ['data' => ['UI' => ['Hello' => 'Hola']]];
+            }
+        };
+
+        $this->assertSame(
+            ['status' => 200, 'headers' => [], 'data' => ['data' => ['UI' => ['Hello' => 'Hola']]]],
+            $http->getConditional('translations', [], 'W/"held"')
+        );
+    }
+
+    /**
+     * CACHE-3 end to end over a socket: a Client fetches the catalog, and when
+     * it is due a second Client on the same cache names its ETag, is answered
+     * 304 with no body, and renders from the catalog held.
+     */
+    public function testACatalogDueForRefreshIsRevalidatedOverTheWire()
+    {
+        $dir = sys_get_temp_dir() . '/langsys-wire-revalidation-' . getmypid() . '-' . mt_rand();
+        $cache = new \Langsys\SDK\Cache\FileCache($dir, 3600);
+        $rendered = [];
+
+        try {
+            $requests = $this->requestsReceivedBy(function ($base) use ($cache, &$rendered) {
+                foreach ([0, 3600] as $later) {
+                    $client = new class ('test-api-key', 'project-etag', ['cache' => $cache, 'api_url' => $base, 'error_log' => false]) extends \Langsys\SDK\Client {
+                        public $later = 0;
+
+                        protected function currentTime()
+                        {
+                            return microtime(true) + $this->later;
+                        }
+                    };
+                    $client->later = $later;
+                    $rendered[] = $client->translate('Hello', 'es-es', 'UI');
+                }
+            }, 'catalog-etag-double.php');
+        } finally {
+            $cache->clear();
+            @rmdir($dir);
+        }
+
+        $reads = array_values(array_filter($requests, function ($request) {
+            return parse_url($request['uri'], PHP_URL_PATH) === '/translations';
+        }));
+
+        $this->assertSame(['Hola', 'Hola'], $rendered);
+        $this->assertCount(2, $reads);
+        $this->assertArrayNotHasKey('if-none-match', $reads[0]['headers']);
+        $this->assertSame('W/"0123456789abcdef0123456789abcdef"', $reads[1]['headers']['if-none-match']);
+        $this->assertSame($reads[0]['uri'], $reads[1]['uri']);
+    }
+
+    /**
+     * The headers kept are the final answer's: an interim `100 Continue`
+     * block, and its headers, are left behind at the next status line.
+     */
+    public function testTheHeadersKeptAreTheFinalAnswersOwn()
+    {
+        $method = new \ReflectionMethod(HttpClient::class, 'withHeaderLine');
+        $method->setAccessible(true);
+
+        $headers = [];
+        foreach ([
+            "HTTP/1.1 100 Continue\r\n",
+            "ETag: W/\"interim\"\r\n",
+            "X-Interim: 1\r\n",
+            "\r\n",
+            "HTTP/1.1 304 Not Modified\r\n",
+            "ETag:  W/\"final\" \r\n",
+            "X-Langsys-Write-Enabled: false\r\n",
+            "\r\n",
+        ] as $line) {
+            $headers = $method->invoke(null, $headers, $line);
+        }
+
+        $this->assertSame(['etag' => 'W/"final"', 'x-langsys-write-enabled' => 'false'], $headers);
+    }
+
+    private function httpAt($base, $logger = null)
+    {
+        return new HttpClient(new Config([
+            'api_key' => 'test-api-key',
+            'project_id' => 'test-project-id',
+            'api_url' => $base,
+        ]), $logger);
+    }
+
+    /**
      * Run $drive against a stand-in API on a loopback port, and return the
      * requests the API received, oldest first. $drive is passed the base URL to
-     * point a Client at.
+     * point a Client at. $double names the stand-in, a router in tests/fixtures.
      *
      * @return array[]
      */
-    private function requestsReceivedBy(callable $drive)
+    private function requestsReceivedBy(callable $drive, $double = 'wire5-double.php')
     {
         $log = tempnam(sys_get_temp_dir(), 'langsys-wire5-');
         $port = $this->freePort();
-        $router = dirname(__DIR__) . '/fixtures/wire5-double.php';
+        $router = dirname(__DIR__) . '/fixtures/' . $double;
 
         $descriptors = [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']];
         // Non-blocking, so reading stderr for a diagnostic cannot hang the suite.

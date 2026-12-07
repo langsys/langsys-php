@@ -2048,7 +2048,7 @@ class PageTranslator
         // The write-permission check is deliberately NOT repeated here; the flush
         // performs it once and clears the queue silently on a read-only key.
         foreach ($newPhrases as $phrase) {
-            $this->client->queuePhraseForRegistration($phrase['text'], $phrase['category'], isset($phrase['previous_category']) ? $phrase['previous_category'] : null);
+            $this->client->queuePhraseForRegistration($phrase['text'], $phrase['category'], isset($phrase['previous_category']) ? $phrase['previous_category'] : null, $locale);
         }
 
         foreach ($newContentBlocks as $block) {
@@ -2057,7 +2057,8 @@ class PageTranslator
                 $block['category'],
                 $block['customId'],
                 isset($block['phrases']) ? $block['phrases'] : [],
-                isset($block['previous_category']) ? $block['previous_category'] : null
+                isset($block['previous_category']) ? $block['previous_category'] : null,
+                $locale
             );
         }
     }
