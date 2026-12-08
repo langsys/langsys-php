@@ -84,6 +84,12 @@ class Interpolator
     const ICU_SPACE = '(?:\s|\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9])';
 
     /**
+     * The byte maskIcuQuotes() writes over quoted text: none of ICU's syntax,
+     * no white space and no part of a name.
+     */
+    const QUOTED = "\x1A";
+
+    /**
      * @var LoggerInterface|null
      */
     protected $logger;
@@ -758,12 +764,19 @@ class Interpolator
      * @param int $depth
      * @param array $recovered Argument name => recovered rendering, added to
      * @param string $prefix
+     * @param string|null $mask $text as maskIcuQuotes() leaves it, where the
+     *                          nodes are looked for: what the phrase quotes is
+     *                          text, and comes back as written
      * @return string
      */
-    protected function recoverMissingNodes($text, array $missing, array $params, $locale, $depth = 0, array &$recovered = [], $prefix = 'langsys_recovered_')
+    protected function recoverMissingNodes($text, array $missing, array $params, $locale, $depth = 0, array &$recovered = [], $prefix = 'langsys_recovered_', $mask = null)
     {
         if ($depth > self::MAX_ICU_DEPTH) {
             return $text;
+        }
+
+        if ($mask === null) {
+            $mask = $this->maskIcuQuotes($text);
         }
 
         // missingIcuArguments() returns a LIST of names; flip it so membership
@@ -775,13 +788,13 @@ class Interpolator
         $i = 0;
 
         while ($i < $length) {
-            if ($text[$i] !== '{') {
+            if ($mask[$i] !== '{') {
                 $out .= $text[$i];
                 $i++;
                 continue;
             }
 
-            $end = $this->matchingBrace($text, $i);
+            $end = $this->matchingBrace($mask, $i);
 
             if ($end === null) {
                 // Unbalanced - emit verbatim rather than looping forever.
@@ -801,18 +814,118 @@ class Interpolator
                 // value. Any `#` inside a recovered plural is the literal
                 // {argName}, the visible gap the rule asks for.
                 $argument = $prefix . count($recovered);
-                $recovered[$argument] = $this->renderIcuArgument($body, $params, $locale, $depth);
+                $rendering = $this->renderIcuArgument($body, $params, $locale, $depth);
+
+                // The branch renderer reads no quoting, so a branch that
+                // quotes a brace is one it cannot read, and it hands back the
+                // construct: shown as the gap, never as its source.
+                if ($rendering === '{' . $body . '}' && substr($mask, $i + 1, $end - $i - 1) !== $body) {
+                    $rendering = '{' . $name . '}';
+                }
+
+                $recovered[$argument] = $rendering;
                 $out .= '{' . $argument . '}';
             } else {
                 // Supplied, or not branch-typed: keep it verbatim for intl, but
                 // recover anything missing nested inside it.
-                $out .= '{' . $this->recoverMissingNodes($body, $missing, $params, $locale, $depth + 1, $recovered, $prefix) . '}';
+                $out .= '{' . $this->recoverMissingNodes($body, $missing, $params, $locale, $depth + 1, $recovered, $prefix, substr($mask, $i + 1, $end - $i - 1)) . '}';
             }
 
             $i = $end + 1;
         }
 
         return $out;
+    }
+
+    /**
+     * A pattern with the text ICU's apostrophe quotes written over, byte for
+     * byte, so that every brace left in it is syntax.
+     *
+     * An apostrophe opens quoted text before a brace, before `#` in a plural's
+     * branch and before `|` in a choice, and before anything in the style of a
+     * number or a date; the next apostrophe closes it, or the pattern's end.
+     * Two apostrophes together are one apostrophe and quote nothing, inside a
+     * quote too.
+     *
+     * @param string $text
+     * @return string As long as $text
+     */
+    protected function maskIcuQuotes($text)
+    {
+        if (strpos($text, "'") === false) {
+            return $text;
+        }
+
+        $mask = $text;
+        $length = strlen($text);
+
+        // Where the walk is, innermost last: a message, which is text, or an
+        // argument's own syntax, whose braces hold messages. Beside each,
+        // what an apostrophe may quote in those messages other than a brace.
+        $inside = [[true, '']];
+        $i = 0;
+
+        while ($i < $length) {
+            $char = $text[$i];
+            list($message, $quotable) = $inside[count($inside) - 1];
+
+            if ($char === '{') {
+                // ICU reads a type in any case.
+                $type = $message && preg_match('/\G\{[^,{}\']*,' . self::ICU_SPACE . '*([a-z]+)/i', $text, $m, 0, $i) ? strtolower($m[1]) : '';
+
+                if (!$message) {
+                    $inside[] = [true, $quotable];
+                } elseif ($type === 'choice') {
+                    // A choice's style is its messages, bars between them.
+                    $inside[] = [true, '|'];
+                } else {
+                    $inside[] = [false, $type === 'plural' || $type === 'selectordinal' ? '#' : ''];
+                }
+                $i++;
+                continue;
+            }
+
+            if ($char === '}') {
+                if (count($inside) > 1) {
+                    array_pop($inside);
+                }
+                $i++;
+                continue;
+            }
+
+            if ($char !== "'") {
+                $i++;
+                continue;
+            }
+
+            $next = $i + 1 < $length ? $text[$i + 1] : '';
+
+            if ($next === "'") {
+                $i += 2;
+                continue;
+            }
+
+            // In an argument's own syntax, a number's or a date's style, an
+            // apostrophe quotes whatever follows it.
+            if ($message && ($next === '' || strpos('{}' . $quotable, $next) === false)) {
+                $i++;
+                continue;
+            }
+
+            // Quoted, to the apostrophe that closes it.
+            $end = $i + 1;
+            while ($end < $length && ($text[$end] !== "'" || ($end + 1 < $length && $text[$end + 1] === "'"))) {
+                $end += $text[$end] === "'" ? 2 : 1;
+            }
+
+            for ($k = $i; $k <= $end && $k < $length; $k++) {
+                $mask[$k] = self::QUOTED;
+            }
+
+            $i = $end + 1;
+        }
+
+        return $mask;
     }
 
     /**
@@ -849,6 +962,8 @@ class Interpolator
         // between a name and its comma (common in Arabic and Hebrew
         // translations) still types the argument. Missing it would format a
         // plural's count into a string and select the wrong branch.
+        // An argument typed only inside quoted text is text there.
+        $text = $this->maskIcuQuotes($text);
         $name = preg_quote((string) $name, '/');
         $space = '[\s\x{85}\x{200E}\x{200F}\x{2028}\x{2029}]*';
         $typed = @preg_match('/\{' . $space . $name . $space . ',/u', $text);
@@ -911,7 +1026,8 @@ class Interpolator
      */
     protected function missingIcuArguments($text, array $params)
     {
-        if (!preg_match_all('/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:plural|select|selectordinal|number|date|time)\s*[,}]/', $text, $m)) {
+        // An argument written inside quoted text is text: it takes no value.
+        if (!preg_match_all('/\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:plural|select|selectordinal|number|date|time)\s*[,}]/', $this->maskIcuQuotes($text), $m)) {
             return [];
         }
 

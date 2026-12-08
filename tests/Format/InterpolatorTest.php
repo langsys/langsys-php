@@ -1062,6 +1062,130 @@ class InterpolatorTest extends TestCase
         $this->assertSame('pl', $context['locale']);
     }
 
+    /**
+     * What a phrase quotes with ICU's apostrophe is text, an argument written
+     * inside it included: it takes no value and prints as written, while a
+     * plural outside the quote that was given no value still renders its
+     * branch around the gap.
+     *
+     * The control is ext-intl's own reading of each pattern's quotes: given
+     * the count, it prints the same text with the count in the gap.
+     *
+     * @dataProvider quotedArgumentProvider
+     */
+    public function testAnArgumentInsideQuotedTextIsNeverRecovered($pattern, array $params, $expected): void
+    {
+        $this->requireIntl();
+
+        $pattern = str_replace('<left>', '{n, plural, other {# left}}', $pattern);
+
+        $this->assertSame(
+            str_replace('{n} left', '7 left', $expected),
+            \MessageFormatter::formatMessage('en', $pattern, $params + ['n' => 7]),
+            'control: what ext-intl prints, given the count'
+        );
+
+        $this->assertSame($expected, $this->interpolator->interpolate($pattern, $params, 'en-us'));
+    }
+
+    /**
+     * `<left>` stands for `{n, plural, other {# left}}`, a plural given no
+     * value, which renders `{n} left`.
+     */
+    public function quotedArgumentProvider()
+    {
+        return [
+            'a quoted argument alone' => ["Write '{n, number}' to show a count", [], 'Write {n, number} to show a count'],
+            'beside the same argument unquoted' => ["'{n, number}' is how <left> is written", [], '{n, number} is how {n} left is written'],
+            'beside an argument that has its value' => ["Write '{n, number}' to show {m, number}", ['m' => 5], 'Write {n, number} to show 5'],
+            'a quoted plural' => ["Use '{n, plural, one {#} other {#}}' for <left>", [], 'Use {n, plural, one {#} other {#}} for {n} left'],
+            'inside a select that has its value' => ["{g, select, a {'{n, number}' and <left>} other {x}}", ['g' => 'a'], '{n, number} and {n} left'],
+            'after an apostrophe that quotes nothing' => ["{g, select, other {it's <left> '{n, number}'}}", ['g' => 'x'], "it's {n} left {n, number}"],
+            'a quoted closing brace' => ["{g, select, other {a '}' b <left>}}", ['g' => 'x'], 'a } b {n} left'],
+            'a quoted opening brace' => ["{g, select, other {a '{' b <left>}}", ['g' => 'x'], 'a { b {n} left'],
+            'a quote open to the end' => ["<left> '{n, number} forever", [], '{n} left {n, number} forever'],
+            'two apostrophes are one, and open nothing' => ["don''t wait: ''<left>''", [], "don't wait: '{n} left'"],
+            'two apostrophes inside a quote do not close it' => ["'{it''s {n, number}}' <left>", [], "{it's {n, number}} {n} left"],
+            'a quoted # in a plural branch opens a quote' => ["{k, plural, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a selectordinal branch' => ["{k, selectordinal, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a plural whose type follows a direction mark' => ["{k,\u{200F}plural, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a plural written in capitals' => ["{k, PLURAL, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a selectordinal in mixed case' => ["{k, SelectOrdinal, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'an apostrophe before # outside a plural quotes nothing' => ["'#<left>'", [], "'#{n} left'"],
+            'nor after a plural has closed' => ["{k, plural, other {x}} '#<left>'", ['k' => 3], "x '#{n} left'"],
+            'nor in a select' => ["{g, select, other {'#<left> x}}", ['g' => 'x'], "'#{n} left x"],
+            'nor in a select inside a plural' => ["{k, plural, other {{g, select, other {'#<left> x}}}}", ['k' => 3, 'g' => 'x'], "'#{n} left x"],
+            'a quoted bar in a choice' => ["{c, choice, 0#a'|'<left>|1#b '{n, number}'}", ['c' => 0], 'a|{n} left'],
+            'a quoted argument in a choice' => ["{c, choice, 0#a'|'<left>|1#b '{n, number}'}", ['c' => 1], 'b {n, number}'],
+            'an apostrophe in a choice that quotes nothing' => ["{c, choice, 0#it's <left>|1#b}", ['c' => 0], "it's {n} left"],
+            'an apostrophe in a choice written in capitals' => ["{c, CHOICE, 0#it's <left>|1#b}", ['c' => 0], "it's {n} left"],
+            'an apostrophe before a bar outside a choice quotes nothing' => ["{g, select, other {'|<left> x}}", ['g' => 'x'], "'|{n} left x"],
+            'text quoted in a number style' => ["{m, number, #'{n, number}'} <left>", ['m' => 5], ' 5{n, number} {n} left'],
+            'any text quoted in a number style' => ["{m, number, #'a {n, number}'} <left>", ['m' => 5], ' 5a {n, number} {n} left'],
+            'text quoted in a date style' => ["{m, date, 'at {n, number}'} <left>", ['m' => 0], ' at {n, number} {n} left'],
+        ];
+    }
+
+    /**
+     * A select or plural given no value whose branch quotes a brace shows as
+     * its gap. The SDK's own branch renderer reads no quoting, so it cannot
+     * tell that brace from syntax, and the construct itself is never shown.
+     *
+     * @dataProvider quotedBraceInARecoveredBranchProvider
+     */
+    public function testARecoveredBranchThatQuotesABraceShowsItsGapNotItsSource($pattern, $expected): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame($expected, $this->interpolator->interpolate($pattern, [], 'en-us'));
+    }
+
+    public function quotedBraceInARecoveredBranchProvider()
+    {
+        return [
+            'a select' => ["{gender, select, female {Elle a écrit '{'} other {Use '{' to open a block}}", '{gender}'],
+            'a plural, inside a sentence' => ["You have {n, plural, one {# item '{'} other {# items '{'}} here", 'You have {n} here'],
+            'control: no quoted brace' => ["{gender, select, female {Elle} other {Use it's block}}", "Use it's block"],
+            'a branch that quotes a whole argument is still rendered, its apostrophes kept' => ["{g, select, other {They wrote '{n, number}' here}}", "They wrote '{n}' here"],
+            'a construct with no other branch and no quoted text is shown as written' => ['A {g, select, a {x}} b {n, plural, other {# left}}', 'A {g, select, a {x}} b {n} left'],
+        ];
+    }
+
+    /**
+     * An argument typed only inside quoted text is not typed: its value
+     * outside the quote is formatted for the locale as any plain value is.
+     */
+    public function testAnArgumentTypedOnlyInsideQuotedTextIsFormattedAsAPlainValue(): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame(
+            'Write {n, number} for a count. Total: 1.234,5',
+            $this->interpolator->interpolate("Write '{n, number}' for a count. Total: {n}", ['n' => 1234.5], 'de-de')
+        );
+        $this->assertSame('Total: 1.234,5', $this->interpolator->interpolate('Total: {n}', ['n' => 1234.5], 'de-de'), 'control: as with no quote at all');
+        $this->assertSame(
+            "it's {n, number}: 1.234,5 Sachen",
+            $this->interpolator->interpolate("it's '{n, number}': {n, plural, one {# Sache} other {# Sachen}}", ['n' => 1234.5], 'de-de'),
+            'control: typed outside the quote, it is still the number the plural counts'
+        );
+    }
+
+    /**
+     * A phrase whose only arguments without a value are quoted has defaulted
+     * none.
+     */
+    public function testNoNoticeForAnArgumentThatIsOnlyQuoted(): void
+    {
+        $this->requireIntl();
+
+        $logger = new RecordingLogger();
+
+        (new Interpolator($logger))->interpolate("Write '{n, number}' to show a count", [], 'en-us');
+
+        $this->assertSame([], $logger->records);
+    }
+
     public function testNoNoticeWhenNothingWasDefaulted()
     {
         $this->requireIntl();

@@ -5,6 +5,39 @@ All notable changes to the Langsys PHP SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-08
+
+### Fixed
+
+- **A phrase missed in a locale other than the request's is registered once.** A request or
+  worker that calls `translate($phrase, 'fr-fr')` while its own locale is another one left
+  the fr-fr catalog fresh after registering the miss, so every later request missed the
+  phrase and registered it again until that catalog went stale, and with a `cache_ttl` of 0
+  for as long as it stayed cached. The flush makes due the catalog of each locale a phrase or
+  content block it sent was missed in: the request's own, unless the call named another. What
+  a flush could not send keeps its catalog fresh until the flush that sends it.
+- **A miss queued before the request's catalog is read no longer hides that catalog.** The
+  queue noted each miss in the request's in-memory catalog of the request's locale, and
+  created that catalog when the request had not read it. A later read in that locale then
+  got only those notes: the page rendered source text for phrases the catalog holds, and
+  registered them again. A miss is noted only in a catalog the request holds, the one it was
+  read in.
+- **A cache lifetime near the largest integer keeps the catalog cached.** The catalog is
+  cached for its freshness and a week more, and with a `cache_ttl` within a week of
+  `PHP_INT_MAX` (the text `99999999999999999999`, an environment value written for "forever",
+  is read as that) the sum was a float. A cache that reads a float as no lifetime dropped the
+  catalog, as Laravel's does, so every request downloaded it in full. The lifetime handed to
+  the cache is always an integer, `PHP_INT_MAX` at most.
+- **An argument inside quoted text is printed as written.** A phrase that quotes an argument
+  with ICU's apostrophe (`Write '{n, number}' to show a count`), rendered with no value for
+  that name, printed an internal name in its place (`{langsys_recovered_0}`), and logged the
+  argument as defaulted. What a phrase quotes is text and takes no value: where ext-intl
+  formats the phrase it prints as written, beside an argument of the same name outside the
+  quote that still shows its gap, and an argument typed only inside a quote no longer changes
+  how its value prints outside it. The one place quoting is still not read is the branch of a
+  plural or select that is itself given no value, which the SDK renders: quoted text there
+  keeps its apostrophes, and a branch that quotes a brace shows as `{name}`.
+
 ## [2.3.0] - 2026-12-07
 
 ### Added
@@ -758,6 +791,7 @@ First tagged release.
   instead. This cannot be detected at runtime; see README.
 
 [Unreleased]: https://github.com/langsys/langsys-php/compare/v2.2.2...HEAD
+[2.3.1]: https://github.com/langsys/langsys-php/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/langsys/langsys-php/compare/v2.2.2...v2.3.0
 [2.2.2]: https://github.com/langsys/langsys-php/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/langsys/langsys-php/compare/v2.2.0...v2.2.1
