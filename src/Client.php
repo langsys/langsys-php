@@ -1358,7 +1358,8 @@ class Client
      * its ETag and the time it was fetched, written whole so the ETag is never
      * beside another catalog. It holds no write decision (GATE-4).
      *
-     * The entry is kept for its freshness and CATALOG_HOLD past it. A catalog
+     * The entry is kept for its freshness and CATALOG_HOLD past it, or for the
+     * longest lifetime an integer holds when the two pass it. A catalog
      * that never goes stale is written with no lifetime of ours: the cache's
      * own applies, since what 0 means is each cache's to say.
      *
@@ -1378,7 +1379,9 @@ class Client
         ];
 
         if ($freshFor > 0) {
-            $this->cache->set($cacheKey, $entry, $freshFor + self::CATALOG_HOLD);
+            // Always an integer: past the largest the sum is a float, which
+            // a cache may read as no lifetime at all.
+            $this->cache->set($cacheKey, $entry, $freshFor > PHP_INT_MAX - self::CATALOG_HOLD ? PHP_INT_MAX : $freshFor + self::CATALOG_HOLD);
         } else {
             $this->cache->set($cacheKey, $entry);
         }

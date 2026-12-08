@@ -355,6 +355,38 @@ class CatalogRevalidationTest extends TestCase
     }
 
     /**
+     * The week past its freshness never takes the lifetime out of an integer's
+     * range: a freshness that leaves no room for it is kept for the longest
+     * lifetime there is. A lifetime that is no integer is one a cache may read
+     * as none, and drop the catalog.
+     *
+     * @dataProvider longestLifetimeProvider
+     */
+    public function testALifetimeTooLongToAddAWeekToIsTheLongestThereIs($freshFor, $lifetime): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+
+        $this->request(['cache_ttl' => $freshFor])->translate('Hello', null, 'UI');
+
+        $this->assertSame($lifetime, $this->cache->ttls[self::KEY]);
+
+        $this->clock->now += 10 * 365 * 86400;
+        $this->request(['cache_ttl' => $freshFor])->translate('Hello', null, 'UI');
+        $this->assertCount(1, $this->catalogReads(), 'and it is still fresh ten years on');
+    }
+
+    public function longestLifetimeProvider()
+    {
+        return [
+            'the last freshness with room for the week' => [PHP_INT_MAX - 7 * 86400, PHP_INT_MAX],
+            'one second more' => [PHP_INT_MAX - 7 * 86400 + 1, PHP_INT_MAX],
+            'the longest freshness' => [PHP_INT_MAX, PHP_INT_MAX],
+            'a number too long to hold, written for "forever"' => ['99999999999999999999', PHP_INT_MAX],
+            'control: ten years' => [10 * 365 * 86400 + 1, 10 * 365 * 86400 + 1 + 7 * 86400],
+        ];
+    }
+
+    /**
      * A lifetime of 0 means a catalog that never goes stale: it is never asked
      * about again, and it is written with no lifetime of the SDK's, so the
      * cache keeps it for as long as the cache itself keeps an entry.

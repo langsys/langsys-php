@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   got only those notes: the page rendered source text for phrases the catalog holds, and
   registered them again. A miss is noted only in a catalog the request holds, the one it was
   read in.
+- **A cache lifetime near the largest integer keeps the catalog cached.** The catalog is
+  cached for its freshness and a week more, and with a `cache_ttl` within a week of
+  `PHP_INT_MAX` (`99999999999999999999`, written for "forever", is read as that) the sum was
+  a float. A cache that reads a float as no lifetime dropped the catalog, as Laravel's does,
+  so every request downloaded it in full. The lifetime handed to the cache is always an
+  integer, `PHP_INT_MAX` at most.
 
 ## [2.3.0] - 2026-12-07
 
