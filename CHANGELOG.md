@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a float. A cache that reads a float as no lifetime dropped the catalog, as Laravel's does,
   so every request downloaded it in full. The lifetime handed to the cache is always an
   integer, `PHP_INT_MAX` at most.
+- **An argument inside quoted text is printed as written.** A phrase that quotes an argument
+  with ICU's apostrophe (`Write '{n, number}' to show a count`), rendered with no value for
+  that name, printed an internal name in its place (`{langsys_recovered_0}`), and logged the
+  argument as defaulted. What a phrase quotes is text and takes no value: where ext-intl
+  formats the phrase it prints as written, beside an argument of the same name outside the
+  quote that still shows its gap.
 
 ## [2.3.0] - 2026-12-07
 
