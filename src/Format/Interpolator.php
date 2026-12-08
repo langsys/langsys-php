@@ -814,7 +814,16 @@ class Interpolator
                 // value. Any `#` inside a recovered plural is the literal
                 // {argName}, the visible gap the rule asks for.
                 $argument = $prefix . count($recovered);
-                $recovered[$argument] = $this->renderIcuArgument($body, $params, $locale, $depth);
+                $rendering = $this->renderIcuArgument($body, $params, $locale, $depth);
+
+                // The branch renderer reads no quoting, so a branch that
+                // quotes a brace is one it cannot read, and it hands back the
+                // construct: shown as the gap, never as its source.
+                if ($rendering === '{' . $body . '}' && substr($mask, $i + 1, $end - $i - 1) !== $body) {
+                    $rendering = '{' . $name . '}';
+                }
+
+                $recovered[$argument] = $rendering;
                 $out .= '{' . $argument . '}';
             } else {
                 // Supplied, or not branch-typed: keep it verbatim for intl, but
@@ -861,7 +870,8 @@ class Interpolator
             list($message, $quotable) = $inside[count($inside) - 1];
 
             if ($char === '{') {
-                $type = $message && preg_match('/\G\{[^,{}\']*,' . self::ICU_SPACE . '*([a-z]+)/', $text, $m, 0, $i) ? $m[1] : '';
+                // ICU reads a type in any case.
+                $type = $message && preg_match('/\G\{[^,{}\']*,' . self::ICU_SPACE . '*([a-z]+)/i', $text, $m, 0, $i) ? strtolower($m[1]) : '';
 
                 if (!$message) {
                     $inside[] = [true, $quotable];
@@ -952,6 +962,8 @@ class Interpolator
         // between a name and its comma (common in Arabic and Hebrew
         // translations) still types the argument. Missing it would format a
         // plural's count into a string and select the wrong branch.
+        // An argument typed only inside quoted text is text there.
+        $text = $this->maskIcuQuotes($text);
         $name = preg_quote((string) $name, '/');
         $space = '[\s\x{85}\x{200E}\x{200F}\x{2028}\x{2029}]*';
         $typed = @preg_match('/\{' . $space . $name . $space . ',/u', $text);

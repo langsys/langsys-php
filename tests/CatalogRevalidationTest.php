@@ -6,6 +6,7 @@ use Langsys\SDK\Cache\FileCache;
 use Langsys\SDK\Client;
 use Langsys\SDK\Exception\ApiException;
 use Langsys\SDK\Exception\LangsysException;
+use Langsys\SDK\Html\PageTranslator;
 use Langsys\SDK\Messages\ServerMessage;
 use Langsys\SDK\Snapshot\Snapshot;
 use Langsys\SDK\Tests\Mock\ArrayCache;
@@ -1200,6 +1201,132 @@ class CatalogRevalidationTest extends TestCase
         $this->clock->now += 600;
         $this->assertSame(1, $client->flushPendingRegistrations()['phrases']);
         $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+    }
+
+    /**
+     * A flush that sent only part of what it held marks the catalogs of what
+     * it sent. What it could not send keeps its catalog fresh until the flush
+     * that sends it.
+     *
+     * @dataProvider refusedKindProvider
+     */
+    public function testAPartialFlushMarksOnlyTheCatalogsOfWhatItSent($refused, $sent, $kept): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $refuse = true;
+        $this->http->answerWith('POST', 'translatable-items', function ($request) use (&$refuse, $refused) {
+            foreach ($request['data']['translatable_items'] as $item) {
+                $block = isset($item['type']) && $item['type'] === 'content_block';
+                if ($refuse && $block === ($refused === 'blocks')) {
+                    throw new ApiException('Refused', 500);
+                }
+            }
+
+            return ['status' => true];
+        });
+        $client = $this->request([], 'es-es');
+        $client->translate('New phrase', 'fr-fr', 'UI');
+        $client->getTranslations('de-de');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'de-de');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertSame([1, 1], [$result['phrases'] + $result['content_blocks'], $result['retained']], 'control: one sent, one kept');
+
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_' . $sent . '_icu']['fetched_at']);
+        $this->assertSame((int) $this->clock->now, $this->cache->entries['catalog_project-id_' . $kept . '_icu']['fetched_at'], 'the catalog of what was not sent stays fresh');
+
+        $refuse = false;
+        $this->clock->now += 600;
+        $result = $client->flushPendingRegistrations();
+        $this->assertSame(1, $result['phrases'] + $result['content_blocks'], 'control: the rest was sent');
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_' . $kept . '_icu']['fetched_at'], 'and its catalog is due once it is');
+    }
+
+    public function refusedKindProvider()
+    {
+        return [
+            'the content blocks are refused' => ['blocks', 'fr-fr', 'de-de'],
+            'the phrases are refused' => ['phrases', 'de-de', 'fr-fr'],
+        ];
+    }
+
+    /**
+     * A miss queued again with no locale named was read in the request's own
+     * catalog too.
+     *
+     * @dataProvider queuedAgainProvider
+     */
+    public function testAMissQueuedAgainWithNoLocaleNamedLeavesTheRequestsCatalogDue(callable $queue): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->getTranslations('es-es');
+        $client->getTranslations('fr-fr');
+        $queue($client, 'fr-fr');
+        $queue($client, null);
+
+        $client->flushPendingRegistrations();
+
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+        $this->assertSame(0, $this->cache->entries[self::KEY]['fetched_at']);
+    }
+
+    public function queuedAgainProvider()
+    {
+        return [
+            'a phrase' => [function (Client $client, $locale) {
+                $client->queuePhraseForRegistration('New phrase', 'UI', null, $locale);
+            }],
+            'a content block' => [function (Client $client, $locale) {
+                $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, $locale);
+            }],
+        ];
+    }
+
+    /**
+     * A queue dropped because the request may not write takes its catalogs
+     * with it: a later flush that may write marks nothing for them.
+     */
+    public function testAQueueDroppedForARequestThatMayNotWriteMarksNothingLater(): void
+    {
+        $this->http->setResponse('GET', 'authorize-project/project-id', [
+            'data' => ['key_type' => 'write', 'write_enabled' => false, 'base_locale' => 'en-us'],
+        ]);
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->translate('Dropped phrase', 'fr-fr', 'UI');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'fr-fr');
+        $this->assertSame('not_write_enabled', $client->flushPendingRegistrations()['reason'], 'control: the queue was dropped');
+
+        $this->http->setResponse('GET', 'authorize-project/project-id', [
+            'data' => ['key_type' => 'write', 'write_enabled' => true, 'base_locale' => 'en-us'],
+        ]);
+        $client->authorize(true);
+        $client->translate('Sent phrase', null, 'UI');
+        $this->assertSame(1, $client->flushPendingRegistrations()['phrases'], 'control: the later flush registered');
+
+        $this->assertSame(0, $this->cache->entries[self::KEY]['fetched_at'], 'control: its own catalog is due');
+        $this->assertSame((int) $this->clock->now, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+    }
+
+    /**
+     * A page and a server message mark the catalog they were read in.
+     */
+    public function testAPageAndAMessageLeaveTheCatalogTheyWereReadInDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->getTranslations('es-es');
+
+        (new PageTranslator($client, $client->getTranslatableAttributes()))->translate('<html><body><p>Brand new page text</p></body></html>', 'fr-fr', 'UI');
+        $client->translateMessage(['template' => 'A server template', 'message' => 'A server template'], 'de-de');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertGreaterThan(1, $result['phrases'] + $result['content_blocks'], 'control: both were sent');
+
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_de-de_icu']['fetched_at']);
+        $this->assertSame((int) $this->clock->now, $this->cache->entries[self::KEY]['fetched_at'], 'a catalog nothing was missed in stays fresh');
     }
 
     /**

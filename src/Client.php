@@ -128,12 +128,13 @@ class Client
     protected $pendingPhrases = [];
 
     /**
-     * The locales the queued misses were read in, as keys: the catalogs a
-     * flush that registers marks due.
+     * The locales each queued miss was read in, as keys: `phrases` by the
+     * queue's key, `blocks` by custom id. They are the catalogs a flush marks
+     * due once it has sent the miss.
      *
-     * @var array<string, true>
+     * @var array<string, array<string, array<string, true>>>
      */
-    protected $missLocales = [];
+    protected $missLocales = ['phrases' => [], 'blocks' => []];
 
     /**
      * @var array Pending content blocks to register (queued during translateContentBlock calls)
@@ -922,7 +923,7 @@ class Client
         }
         $this->pendingPhrases = [];
         $this->pendingContentBlocks = [];
-        $this->missLocales = [];
+        $this->missLocales = ['phrases' => [], 'blocks' => []];
 
         $this->writeEnabled = null;
         $this->locale = null;
@@ -4425,24 +4426,16 @@ class Client
     }
 
     /**
-     * Queue a phrase for registration.
-     *
-     * Also adds to in-memory cache so subsequent translate() calls for the
-     * same phrase don't re-queue it.
-     *
-     * @param string $phrase The phrase to register
-     * @param string $category Category for the phrase
-     * @return void
-     */
-    /**
      * Remember the catalog a queued miss was read in, for the flush that
-     * registers it to mark due.
+     * sends the miss to mark due.
      *
      * @param string|null $locale The locale the miss was read in; the
      *                            request's own when the caller names none
+     * @param string $queue `phrases` or `blocks`
+     * @param string $key The miss's key in that queue
      * @return string|null That locale, or null when there is none
      */
-    protected function missLocale($locale)
+    protected function missLocale($locale, $queue, $key)
     {
         if ($locale === null) {
             $locale = $this->getLocale();
@@ -4453,9 +4446,29 @@ class Client
         }
 
         $locale = LocaleDetector::normalize($locale);
-        $this->missLocales[$locale] = true;
+        $this->missLocales[$queue][$key][$locale] = true;
 
         return $locale;
+    }
+
+    /**
+     * The locales the misses of one queue were read in, forgotten with the
+     * queue they were sent from.
+     *
+     * @param string $queue `phrases` or `blocks`
+     * @return array<string, true>
+     */
+    protected function takeMissLocales($queue)
+    {
+        $locales = [];
+
+        foreach ($this->missLocales[$queue] as $readIn) {
+            $locales += $readIn;
+        }
+
+        $this->missLocales[$queue] = [];
+
+        return $locales;
     }
 
     /**
@@ -4494,9 +4507,7 @@ class Client
             }
 
             // Queued once, and missed in this catalog too.
-            if ($locale !== null) {
-                $this->missLocale($locale);
-            }
+            $this->missLocale($locale, 'phrases', $key);
 
             return;
         }
@@ -4518,7 +4529,7 @@ class Client
         // Note it in the catalog it was missed in, where this request holds
         // that catalog (empty string = no translation yet). A catalog the
         // request has not read is left to be read.
-        $locale = $this->missLocale($locale);
+        $locale = $this->missLocale($locale, 'phrases', $key);
         if ($locale !== null && isset($this->translationsMemoryCache[$locale])) {
             if (!isset($this->translationsMemoryCache[$locale][$category])) {
                 $this->translationsMemoryCache[$locale][$category] = [];
@@ -4589,18 +4600,6 @@ class Client
     }
 
     /**
-     * Queue a content block for registration.
-     *
-     * Also adds to in-memory cache so subsequent translateContentBlock() calls for the
-     * same content don't re-queue it.
-     *
-     * @param string $html HTML content
-     * @param string $category Category
-     * @param string $customId Custom ID for the block
-     * @param array $phrases Extracted phrases
-     * @return void
-     */
-    /**
      * Queue a content block for registration at end of request.
      *
      * @param string $html
@@ -4632,9 +4631,7 @@ class Client
             }
 
             // Queued once, and missed in this catalog too.
-            if ($locale !== null) {
-                $this->missLocale($locale);
-            }
+            $this->missLocale($locale, 'blocks', $customId);
 
             return;
         }
@@ -4662,7 +4659,7 @@ class Client
         // Note it in the catalog it was missed in, where this request holds
         // that catalog (empty strings = no translations yet). A catalog the
         // request has not read is left to be read.
-        $locale = $this->missLocale($locale);
+        $locale = $this->missLocale($locale, 'blocks', $customId);
         if ($locale !== null && isset($this->translationsMemoryCache[$locale])) {
             if (!isset($this->translationsMemoryCache[$locale][$category])) {
                 $this->translationsMemoryCache[$locale][$category] = [];
@@ -4820,6 +4817,7 @@ class Client
                 // than returning a success-shaped result for discarded work.
                 $this->pendingPhrases = [];
                 $this->pendingContentBlocks = [];
+                $this->missLocales = ['phrases' => [], 'blocks' => []];
                 $result['skipped'] = $pendingCount;
                 $result['dropped'] = $pendingCount;
                 $result['success'] = false;
@@ -4841,6 +4839,10 @@ class Client
             return $result;
         }
 
+        // The catalogs what was sent was missed in. What stays queued keeps
+        // its own for the flush that sends it.
+        $due = [];
+
         // Register phrases in a single batch
         if (!empty($this->pendingPhrases)) {
             try {
@@ -4848,6 +4850,7 @@ class Client
                 $this->translatableItems->createPhrases($phrases);
                 $result['phrases'] = count($phrases);
                 $this->pendingPhrases = [];
+                $due += $this->takeMissLocales('phrases');
             // \Throwable, not \Exception: this usually runs from the shutdown
             // handler, after the response is sent, where an \Error escaping is
             // a fatal - appended to the page on some SAPIs, and invisible on
@@ -4872,6 +4875,7 @@ class Client
                 $this->translatableItems->createContentBlocks($blocks);
                 $result['content_blocks'] = count($blocks);
                 $this->pendingContentBlocks = [];
+                $due += $this->takeMissLocales('blocks');
             } catch (\Throwable $e) {
                 $this->logger->error('Failed to register content blocks', [
                     'count' => count($this->pendingContentBlocks),
@@ -4899,16 +4903,11 @@ class Client
                 'content_blocks' => $result['content_blocks'],
                 'success' => $result['success'],
             ]);
-            // Each catalog a queued miss was read in: the request's own, when
-            // the caller named none.
-            foreach (array_keys($this->missLocales) as $locale) {
+            // Each catalog a miss that was sent was read in: the request's
+            // own, when the caller named none.
+            foreach (array_keys($due) as $locale) {
                 $this->markCatalogDue((string) $locale);
             }
-        }
-
-        // What is still queued keeps its catalogs for the flush that sends it.
-        if (empty($this->pendingPhrases) && empty($this->pendingContentBlocks)) {
-            $this->missLocales = [];
         }
 
         return $result;
@@ -4985,6 +4984,6 @@ class Client
     {
         $this->pendingPhrases = [];
         $this->pendingContentBlocks = [];
-        $this->missLocales = [];
+        $this->missLocales = ['phrases' => [], 'blocks' => []];
     }
 }

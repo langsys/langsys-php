@@ -1109,6 +1109,8 @@ class InterpolatorTest extends TestCase
             'a quoted # in a plural branch opens a quote' => ["{k, plural, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
             'and in a selectordinal branch' => ["{k, selectordinal, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
             'and in a plural whose type follows a direction mark' => ["{k,\u{200F}plural, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a plural written in capitals' => ["{k, PLURAL, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
+            'and in a selectordinal in mixed case' => ["{k, SelectOrdinal, other {'#{n, number}' # <left>}}", ['k' => 3], '#{n, number} 3 {n} left'],
             'an apostrophe before # outside a plural quotes nothing' => ["'#<left>'", [], "'#{n} left'"],
             'nor after a plural has closed' => ["{k, plural, other {x}} '#<left>'", ['k' => 3], "x '#{n} left'"],
             'nor in a select' => ["{g, select, other {'#<left> x}}", ['g' => 'x'], "'#{n} left x"],
@@ -1116,11 +1118,57 @@ class InterpolatorTest extends TestCase
             'a quoted bar in a choice' => ["{c, choice, 0#a'|'<left>|1#b '{n, number}'}", ['c' => 0], 'a|{n} left'],
             'a quoted argument in a choice' => ["{c, choice, 0#a'|'<left>|1#b '{n, number}'}", ['c' => 1], 'b {n, number}'],
             'an apostrophe in a choice that quotes nothing' => ["{c, choice, 0#it's <left>|1#b}", ['c' => 0], "it's {n} left"],
+            'an apostrophe in a choice written in capitals' => ["{c, CHOICE, 0#it's <left>|1#b}", ['c' => 0], "it's {n} left"],
             'an apostrophe before a bar outside a choice quotes nothing' => ["{g, select, other {'|<left> x}}", ['g' => 'x'], "'|{n} left x"],
             'text quoted in a number style' => ["{m, number, #'{n, number}'} <left>", ['m' => 5], ' 5{n, number} {n} left'],
             'any text quoted in a number style' => ["{m, number, #'a {n, number}'} <left>", ['m' => 5], ' 5a {n, number} {n} left'],
             'text quoted in a date style' => ["{m, date, 'at {n, number}'} <left>", ['m' => 0], ' at {n, number} {n} left'],
         ];
+    }
+
+    /**
+     * A select or plural given no value whose branch quotes a brace shows as
+     * its gap. The SDK's own branch renderer reads no quoting, so it cannot
+     * tell that brace from syntax, and the construct itself is never shown.
+     *
+     * @dataProvider quotedBraceInARecoveredBranchProvider
+     */
+    public function testARecoveredBranchThatQuotesABraceShowsItsGapNotItsSource($pattern, $expected): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame($expected, $this->interpolator->interpolate($pattern, [], 'en-us'));
+    }
+
+    public function quotedBraceInARecoveredBranchProvider()
+    {
+        return [
+            'a select' => ["{gender, select, female {Elle a écrit '{'} other {Use '{' to open a block}}", '{gender}'],
+            'a plural, inside a sentence' => ["You have {n, plural, one {# item '{'} other {# items '{'}} here", 'You have {n} here'],
+            'control: no quoted brace' => ["{gender, select, female {Elle} other {Use it's block}}", "Use it's block"],
+            'a branch that quotes a whole argument is still rendered, its apostrophes kept' => ["{g, select, other {They wrote '{n, number}' here}}", "They wrote '{n}' here"],
+            'a construct with no other branch and no quoted text is shown as written' => ['A {g, select, a {x}} b {n, plural, other {# left}}', 'A {g, select, a {x}} b {n} left'],
+        ];
+    }
+
+    /**
+     * An argument typed only inside quoted text is not typed: its value
+     * outside the quote is formatted for the locale as any plain value is.
+     */
+    public function testAnArgumentTypedOnlyInsideQuotedTextIsFormattedAsAPlainValue(): void
+    {
+        $this->requireIntl();
+
+        $this->assertSame(
+            'Write {n, number} for a count. Total: 1.234,5',
+            $this->interpolator->interpolate("Write '{n, number}' for a count. Total: {n}", ['n' => 1234.5], 'de-de')
+        );
+        $this->assertSame('Total: 1.234,5', $this->interpolator->interpolate('Total: {n}', ['n' => 1234.5], 'de-de'), 'control: as with no quote at all');
+        $this->assertSame(
+            "it's {n, number}: 1.234,5 Sachen",
+            $this->interpolator->interpolate("it's '{n, number}': {n, plural, one {# Sache} other {# Sachen}}", ['n' => 1234.5], 'de-de'),
+            'control: typed outside the quote, it is still the number the plural counts'
+        );
     }
 
     /**

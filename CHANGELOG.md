@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker that calls `translate($phrase, 'fr-fr')` while its own locale is another one left
   the fr-fr catalog fresh after registering the miss, so every later request missed the
   phrase and registered it again until that catalog went stale, and with a `cache_ttl` of 0
-  for as long as it stayed cached. The flush makes due the catalog of each locale a
-  registered phrase or content block was missed in: the request's own, unless the call named
-  another.
+  for as long as it stayed cached. The flush makes due the catalog of each locale a phrase or
+  content block it sent was missed in: the request's own, unless the call named another. What
+  a flush could not send keeps its catalog fresh until the flush that sends it.
 - **A miss queued before the request's catalog is read no longer hides that catalog.** The
   queue noted each miss in the request's in-memory catalog of the request's locale, and
   created that catalog when the request had not read it. A later read in that locale then
@@ -24,16 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read in.
 - **A cache lifetime near the largest integer keeps the catalog cached.** The catalog is
   cached for its freshness and a week more, and with a `cache_ttl` within a week of
-  `PHP_INT_MAX` (`99999999999999999999`, written for "forever", is read as that) the sum was
-  a float. A cache that reads a float as no lifetime dropped the catalog, as Laravel's does,
-  so every request downloaded it in full. The lifetime handed to the cache is always an
-  integer, `PHP_INT_MAX` at most.
+  `PHP_INT_MAX` (the text `99999999999999999999`, an environment value written for "forever",
+  is read as that) the sum was a float. A cache that reads a float as no lifetime dropped the
+  catalog, as Laravel's does, so every request downloaded it in full. The lifetime handed to
+  the cache is always an integer, `PHP_INT_MAX` at most.
 - **An argument inside quoted text is printed as written.** A phrase that quotes an argument
   with ICU's apostrophe (`Write '{n, number}' to show a count`), rendered with no value for
   that name, printed an internal name in its place (`{langsys_recovered_0}`), and logged the
   argument as defaulted. What a phrase quotes is text and takes no value: where ext-intl
   formats the phrase it prints as written, beside an argument of the same name outside the
-  quote that still shows its gap.
+  quote that still shows its gap, and an argument typed only inside a quote no longer changes
+  how its value prints outside it. The one place quoting is still not read is the branch of a
+  plural or select that is itself given no value, which the SDK renders: quoted text there
+  keeps its apostrophes, and a branch that quotes a brace shows as `{name}`.
 
 ## [2.3.0] - 2026-12-07
 
