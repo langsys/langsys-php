@@ -1171,13 +1171,14 @@ request asks the API whether it changed, sending the `ETag` the catalog arrived 
   `Client`, every request asks a failing API once.
 
 Registering what a request queued makes the catalog due at once. After the flush at the end
-of a request registers phrases or content blocks, the catalog held for the request's locale
-stays in the cache with its ETag, and the next request asks the API about it whatever its
-age: the catalog with the new items arrives in full, or a `304` when nothing changed. A
-`sync()` that registered does the same for the locale it was given. A registration you make
-yourself (`registerPhrases()`, `registerContentBlock()`, `applySync()`,
-`importLegacyTranslations()`) leaves the cached catalog as it is: call `clearCache($locale)`
-after one when the next request must read its result.
+of a request registers phrases or content blocks, the catalog held for each locale one of
+them was missed in (the request's own, unless a call named another) stays in the cache with
+its ETag, and the next request asks the API about it whatever its age: the catalog with the
+new items arrives in full, or a `304` when nothing changed. A `sync()` that registered does
+the same for the locale it was given. A registration you make yourself (`registerPhrases()`,
+`registerContentBlock()`, `applySync()`, `importLegacyTranslations()`) leaves the cached
+catalog as it is: call `clearCache($locale)` after one when the next request must read its
+result.
 
 An ETag is sent only for the catalog it came with: the same project, locale and request
 capabilities. An API that sends no ETag is asked for the whole catalog each time it is due,

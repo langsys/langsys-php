@@ -97,7 +97,9 @@ class CatalogRevalidationTest extends TestCase
         foreach ($this->http->getRequests() as $request) {
             if ($request['method'] === 'POST') {
                 foreach ($request['data']['translatable_items'] as $item) {
-                    $phrases[] = $item['phrase'];
+                    if (isset($item['phrase'])) {
+                        $phrases[] = $item['phrase'];
+                    }
                 }
             }
         }
@@ -1055,6 +1057,299 @@ class CatalogRevalidationTest extends TestCase
         $this->assertTrue($result['synced']);
         $this->assertSame(['Not held', 'New'], $this->registered());
         $this->assertSame([$method], $this->cache->refuses, 'control: the cache failed under the sync too');
+    }
+
+    /**
+     * A miss is marked against the catalog it was read in, whatever the
+     * request's own locale: the next request reads that catalog again, finds
+     * the phrase, and registers nothing.
+     *
+     * @dataProvider requestLocaleProvider
+     */
+    public function testAMissReadInAnotherLocaleIsRegisteredOnce($requestLocale): void
+    {
+        $this->serveCatalogThatGains('New phrase');
+
+        for ($job = 0; $job < 3; $job++) {
+            $client = $this->request([], $requestLocale);
+            $client->translate('New phrase', 'fr-fr', 'UI');
+            $client->flushPendingRegistrations();
+        }
+
+        $this->assertSame(['New phrase'], $this->registered());
+        $this->assertSame(['fr-fr', 'fr-fr'], array_column(array_column($this->catalogReads(), 'params'), 'locale'), 'read whole, then once more when it is due; the third job finds it fresh');
+    }
+
+    public function requestLocaleProvider()
+    {
+        return [
+            'another locale' => ['es-es'],
+            'the same locale' => ['fr-fr'],
+        ];
+    }
+
+    /**
+     * One client that serves many jobs, as a queue worker is.
+     */
+    public function testAWorkersMissInAnotherLocaleIsRegisteredOnce(): void
+    {
+        $this->serveCatalogThatGains('New phrase');
+        $client = $this->request();
+
+        for ($job = 0; $job < 3; $job++) {
+            $client->translate('New phrase', 'fr-fr', 'UI');
+            $client->flushPendingRegistrations();
+        }
+
+        $this->assertSame(['New phrase'], $this->registered());
+    }
+
+    /**
+     * A phrase missed in two locales marks both catalogs, though it is queued
+     * once.
+     */
+    public function testAPhraseMissedInTwoLocalesLeavesBothCatalogsDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->translate('New phrase', 'fr-fr', 'UI');
+        $client->translate('New phrase', 'de-de', 'UI');
+        $client->translate('Hello', 'pt-br', 'UI');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertSame(1, $result['phrases'], 'control: queued once');
+
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_de-de_icu']['fetched_at']);
+        $this->assertSame((int) $this->clock->now, $this->cache->entries['catalog_project-id_pt-br_icu']['fetched_at'], 'a catalog no miss was read in stays fresh');
+    }
+
+    /**
+     * A content block marks the catalog it was missed in as a phrase does.
+     */
+    public function testAContentBlockMissedInAnotherLocaleLeavesThatCatalogDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->translate('Hello', 'fr-fr', 'UI');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'fr-fr');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'de-de');
+        $client->getTranslations('de-de');
+
+        $result = $client->flushPendingRegistrations();
+        $this->assertSame([0, 1], [$result['phrases'], $result['content_blocks']], 'control: only the block was sent, once');
+
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_de-de_icu']['fetched_at'], 'and a locale it was missed in again');
+    }
+
+    /**
+     * What a flush could not send is still marked against its catalog when a
+     * later flush sends it.
+     */
+    public function testAMissSentByALaterFlushStillLeavesItsCatalogDue(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $refuse = true;
+        $this->http->answerWith('POST', 'translatable-items', function () use (&$refuse) {
+            if ($refuse) {
+                throw new ApiException('Refused', 500);
+            }
+
+            return ['status' => true];
+        });
+        $client = $this->request([], 'es-es');
+        $client->translate('New phrase', 'fr-fr', 'UI');
+
+        $this->assertSame(1, $client->flushPendingRegistrations()['retained'], 'control: the first flush sent nothing');
+        $this->assertSame((int) $this->clock->now, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at'], 'and marked nothing');
+
+        $refuse = false;
+        $this->clock->now += 600;
+        $this->assertSame(1, $client->flushPendingRegistrations()['phrases']);
+        $this->assertSame(0, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+    }
+
+    /**
+     * A request's catalog is read from the cache or the API however many
+     * misses were queued before its first read: a queued miss is noted only
+     * in a catalog the request already holds.
+     *
+     * @dataProvider queuedBeforeTheReadProvider
+     */
+    public function testAMissQueuedBeforeTheRequestsCatalogIsReadLeavesItToBeRead(callable $queue): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $queue($client);
+
+        $this->assertSame('Hola', $client->translate('Hello', null, 'UI'));
+        $this->assertSame('Hola', $client->translate('Hello', 'fr-fr', 'UI'), 'and a catalog named at the queue');
+
+        $client->flushPendingRegistrations();
+        $this->assertNotContains('Hello', $this->registered(), 'what the catalog holds is not registered again');
+    }
+
+    public function queuedBeforeTheReadProvider()
+    {
+        return [
+            'a miss in another locale' => [function (Client $client) {
+                $client->translate('New phrase', 'fr-fr', 'UI');
+            }],
+            'a miss in another locale after a flush' => [function (Client $client) {
+                $client->translate('Hello', null, 'UI');
+                $client->translate('First', null, 'UI');
+                $client->flushPendingRegistrations();
+                $client->translate('New phrase', 'fr-fr', 'UI');
+            }],
+            'a phrase queued with no locale named' => [function (Client $client) {
+                $client->queuePhraseForRegistration('New phrase', 'UI');
+            }],
+            'a phrase queued against a locale not read' => [function (Client $client) {
+                $client->queuePhraseForRegistration('New phrase', 'UI', null, 'fr-fr');
+            }],
+            'a content block queued with no locale named' => [function (Client $client) {
+                $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text']);
+            }],
+            'a content block queued against a locale not read' => [function (Client $client) {
+                $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'fr-fr');
+            }],
+        ];
+    }
+
+    /**
+     * A queued miss is noted in the catalog it was read in, where a later
+     * read in the request finds it.
+     */
+    public function testAQueuedMissIsNotedInTheCatalogItWasReadIn(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->getTranslations('es-es');
+        $client->translate('New phrase', 'fr-fr', 'UI');
+
+        $this->assertSame(['UI' => ['Hello' => 'Hola', 'New phrase' => '']], $client->getTranslations('fr-fr'));
+        $this->assertSame(['UI' => ['Hello' => 'Hola']], $client->getTranslations('es-es'));
+    }
+
+    /**
+     * A content block is noted there as a phrase is.
+     */
+    public function testAQueuedContentBlockIsNotedInTheCatalogItWasReadIn(): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->getTranslations('es-es');
+        $client->getTranslations('fr-fr');
+        $client->queueContentBlockForRegistration('<p>Block text</p>', 'UI', 'block-1', ['Block text'], null, 'fr-fr');
+
+        $this->assertSame(['UI' => ['Hello' => 'Hola', 'block-1' => ['Block text' => '']]], $client->getTranslations('fr-fr'));
+        $this->assertSame(['UI' => ['Hello' => 'Hola']], $client->getTranslations('es-es'));
+    }
+
+    /**
+     * A miss queued with no locale named was read in the request's own, and a
+     * locale is the same catalog however it is spelled.
+     *
+     * @dataProvider queuedLocaleProvider
+     */
+    public function testAMissQueuedDirectlyLeavesItsCatalogDue($named, $key): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->getTranslations('es-es');
+        $client->getTranslations('fr-fr');
+        $client->queuePhraseForRegistration('New phrase', 'UI', null, $named);
+        $client->queuePhraseForRegistration('New phrase', 'UI', null, $named);
+
+        $locale = substr($key, strlen('catalog_project-id_'), 5);
+        $this->assertSame('', $client->getTranslations($locale)['UI']['New phrase'], 'noted in that catalog');
+
+        $client->flushPendingRegistrations();
+        $this->assertSame(0, $this->cache->entries[$key]['fetched_at']);
+    }
+
+    public function queuedLocaleProvider()
+    {
+        return [
+            'no locale named' => [null, self::KEY],
+            'a locale as the SDK spells it' => ['fr-fr', 'catalog_project-id_fr-fr_icu'],
+            'a locale spelled another way' => ['fr_FR', 'catalog_project-id_fr-fr_icu'],
+        ];
+    }
+
+    /**
+     * A catalog is marked for the misses a flush sent, not for those an
+     * earlier flush sent or the request gave up.
+     *
+     * @dataProvider missesNoLongerQueuedProvider
+     */
+    public function testAFlushLeavesFreshTheCatalogOfAMissItDidNotSend(callable $end): void
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $client = $this->request([], 'es-es');
+        $client->translate('New phrase', 'fr-fr', 'UI');
+        $end($client);
+
+        $client->setLocale('es-es');
+        $client->translate('Hello', 'fr-fr', 'UI');
+        $fresh = $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at'];
+        $this->assertGreaterThan(0, $fresh, 'control: read again, the catalog is fresh');
+
+        $client->translate('Another phrase', null, 'UI');
+        $this->assertSame(1, $client->flushPendingRegistrations()['phrases']);
+
+        $this->assertSame(0, $this->cache->entries[self::KEY]['fetched_at'], 'control: the catalog it was read in is due');
+        $this->assertSame($fresh, $this->cache->entries['catalog_project-id_fr-fr_icu']['fetched_at']);
+    }
+
+    public function missesNoLongerQueuedProvider()
+    {
+        return [
+            'sent by an earlier flush' => [function (Client $client) {
+                $client->flushPendingRegistrations();
+            }],
+            'dropped at the request boundary' => [function (Client $client) {
+                $client->resetRequestState();
+            }],
+            'cleared from the queue' => [function (Client $client) {
+                $client->clearPendingRegistrations();
+            }],
+        ];
+    }
+
+    /**
+     * A phrase cut short is still held back when the whole one is only
+     * queued, with no catalog read in the request.
+     */
+    public function testATruncatedPhraseIsHeldBackWhenTheWholeOneIsOnlyQueued(): void
+    {
+        $client = $this->request([], 'es-es');
+        $client->queuePhraseForRegistration('Read the whole story of the harbour', 'UI');
+        $client->queuePhraseForRegistration('Read the whole story…', 'UI');
+        $client->queuePhraseForRegistration('Read the whole story…', 'Other');
+
+        $this->assertSame(
+            ['UI::Read the whole story of the harbour', 'Other::Read the whole story…'],
+            array_keys($client->getPendingPhrases())
+        );
+    }
+
+    /**
+     * Serve a catalog that holds a phrase from the moment it is registered,
+     * under a new ETag, as the API does.
+     *
+     * @param string $phrase
+     * @return void
+     */
+    private function serveCatalogThatGains($phrase)
+    {
+        $this->http->serveCatalog(['UI' => ['Hello' => 'Hola']], 'W/"one"');
+        $this->http->answerWith('POST', 'translatable-items', function () use ($phrase) {
+            $this->http->serveCatalog(['UI' => ['Hello' => 'Hola', $phrase => '']], 'W/"two"');
+
+            return ['status' => true];
+        });
     }
 
     public function cacheFailureProvider()

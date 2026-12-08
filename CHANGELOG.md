@@ -5,6 +5,24 @@ All notable changes to the Langsys PHP SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A phrase missed in a locale other than the request's is registered once.** A request or
+  worker that calls `translate($phrase, 'fr-fr')` while its own locale is another one left
+  the fr-fr catalog fresh after registering the miss, so every later request missed the
+  phrase and registered it again until that catalog went stale, and with a `cache_ttl` of 0
+  for as long as it stayed cached. The flush makes due the catalog of each locale a
+  registered phrase or content block was missed in: the request's own, unless the call named
+  another.
+- **A miss queued before the request's catalog is read no longer hides that catalog.** The
+  queue noted each miss in the request's in-memory catalog of the request's locale, and
+  created that catalog when the request had not read it. A later read in that locale then
+  got only those notes: the page rendered source text for phrases the catalog holds, and
+  registered them again. A miss is noted only in a catalog the request holds, the one it was
+  read in.
+
 ## [2.3.0] - 2026-12-07
 
 ### Added
