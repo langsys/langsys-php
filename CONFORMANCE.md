@@ -1,6 +1,6 @@
 # Conformance — langsys/langsys-php
 
-This file grades **langsys/langsys-php 2.3.0**, against SDK
+This file grades **langsys/langsys-php 2.3.1**, against SDK
 specification **8.9.0**: blob `4e1ff182` of `docs/sdk-spec.mdx` at `langsys2` commit `589b1ffa`. The blob is derived from the commit with
 `git rev-parse 589b1ffab2e4d0c846b5718b39938f18114a9ad3:docs/sdk-spec.mdx`, not copied, because a
 file that cites a blob it did not derive is asserting rather than checking; and it names a commit
