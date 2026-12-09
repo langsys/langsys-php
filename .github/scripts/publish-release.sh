@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Tag a version on HEAD and make its GitHub release, with the summary as its
+# notes (spec rule REL-2). On Packagist this is the publish: Packagist reads
+# the new tag. A re-run whose version already has its release makes nothing.
+#
+# Environment:
+#   VERSION, TAG     the version, as 2.3.2, and its tag, as v2.3.2
+#   NOTES_FILE       the summary release-plan.sh wrote
+#   GITHUB_REPOSITORY, GITHUB_SHA, GH_TOKEN  (GITHUB_SHA is HEAD)
+#
+# Any problem fails the run, which then posts the failure notice.
+set -u -o pipefail
+
+fail() {
+    echo "::error::$1"
+    exit 1
+}
+
+for name in VERSION TAG NOTES_FILE GITHUB_REPOSITORY GITHUB_SHA; do
+    [ -n "${!name:-}" ] || fail "$name is not set"
+done
+[ -f "$NOTES_FILE" ] || fail "The release's notes are missing"
+work=$(mktemp -d "${TMPDIR:-/tmp}/langsys-publish.XXXXXX") || fail "No working folder could be made"
+trap 'rm -rf "$work"' EXIT
+
+if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > /dev/null 2> "$work/gh.err"; then
+    echo "$TAG already has its GitHub release"
+    exit 0
+fi
+grep -q 'HTTP 404' "$work/gh.err" || fail "Whether $TAG has a GitHub release could not be read"
+
+# The notes go to gh in their file, never as an argument. gh makes the tag on
+# HEAD with the release, unless a re-run's tag is there already.
+gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$NOTES_FILE" > /dev/null \
+    || fail "The GitHub release of $TAG could not be made"
+echo "Released $VERSION: $TAG on $GITHUB_SHA, with its GitHub release"

@@ -1,0 +1,135 @@
+name: Release
+
+# Every merge to main is released once the tests pass on it (spec rule REL-2):
+# the markers on the merge's directive lines give the version, and the run
+# tags it, makes its GitHub release, which on Packagist is the publish, and
+# announces it in Langsys Logs (REL-1). A run that fails posts a failure
+# notice there.
+#
+# Markers, on a line of their own, usually the pull request description's
+# last:
+#   [version:X.Y.Z]   releases exactly that version
+#   [bump:none]       releases nothing; the next release takes it in
+#   [bump:major], [bump:minor], [bump:patch]; with no marker, a patch
+#   [deploy_summary]  the release's notes are the pull request's description;
+#                     otherwise they list the commit subjects since the last
+#                     version ([skip changelog] leaves a commit out)
+#   [skip notification]  no announcement, unless [notify] is there too
+#
+# On a pull request it prints the version and summary the merge would
+# release. A manual run does the same for the branch it runs on, and never
+# releases.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The repository's CI, run once on the merge.
+  ci:
+    name: CI
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  release:
+    name: Release
+    needs: ci
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One release at a time, in the order the merges' runs started waiting,
+    # each counting from the tag the run before it pushed. Never cancelled.
+    concurrency:
+      group: release
+      queue: max
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+
+    steps:
+      # Every tag, so the version counts from the last one.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Work out the version and its notes
+        id: plan
+        env:
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: bash .github/scripts/release-plan.sh
+
+      - name: Tag the version and make its GitHub release
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: bash .github/scripts/publish-release.sh
+
+      # A post never fails the release. The step waits up to ten minutes for
+      # Packagist to list the version.
+      - name: Announce the version in Langsys Logs
+        if: steps.plan.outputs.release == 'true' && steps.plan.outputs.notify == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: langsys/langsys-php
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: bash .github/scripts/announce-release.sh
+
+  # A failed run is reported whatever the merge's markers say, except on a
+  # merge carrying [bump:none], which the script reads from HEAD.
+  failure-notice:
+    name: Failure notice
+    needs: [ci, release]
+    if: failure() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report the failed release in Langsys Logs
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: langsys/langsys-php
+          NOTICE: failure
+          VERSION: ${{ needs.release.outputs.version }}
+        run: bash .github/scripts/announce-release.sh
+
+  dry-run:
+    name: Release (dry run)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      # A pull request checks out the merge GitHub would make, with every tag.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Print the version and notes the merge would release
+        env:
+          DRY_RUN: 'true'
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: bash .github/scripts/release-plan.sh

@@ -1,11 +1,11 @@
 name: CI
 
+# Runs on every pull request. A merge to main runs it once, from the release
+# workflow, which releases the merge only when it passes.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_call:
 
 jobs:
   test:
@@ -145,9 +145,10 @@ jobs:
           exit $status
 
   # A real announcement swallows its own failures, so a broken step would show
-  # only as a missing post. Every CI run builds the latest release's
-  # announcement instead, printing it, and fails if the step could not have
-  # posted it. tests/Release covers the script's other cases on every PHP leg.
+  # only as a missing post. Every CI run, a merge's included, builds the latest
+  # release's announcement instead, printing it, and fails if the step could
+  # not have posted it. tests/Release covers the script's other cases on every
+  # PHP leg.
   announce-dry-run:
     name: Release announcement (dry run)
     runs-on: ubuntu-latest

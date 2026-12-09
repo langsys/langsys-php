@@ -60,12 +60,19 @@ class ReleaseAnnouncementTest extends TestCase
         mkdir(self::$dir . '/bin', 0777, true);
 
         // gh, serving $FAKE_RELEASE's file, a 404 for "404", or failing, and
-        // recording whether a secret reached its environment. Every tool the
-        // stand-ins run themselves is named by its full path.
+        // a run's jobs from $FAKE_JOBS through its --jq filter, recording
+        // whether a secret reached its environment. Every tool the stand-ins
+        // run themselves is named by its full path.
+        $jq = trim((string) shell_exec('command -v jq'));
         file_put_contents(self::$dir . '/bin/gh', implode("\n", [
             '#!/bin/sh',
             'echo "$*" >> "$GH_LOG"',
             self::secretInEnvironment('gh'),
+            'case "$*" in *"/actions/runs/"*)',
+            '    [ -n "$FAKE_JOBS" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
+            '    filter=; previous=; for a in "$@"; do [ "$previous" = --jq ] && filter=$a; previous=$a; done',
+            '    exec ' . escapeshellarg($jq) . ' -r "$filter" "$FAKE_JOBS" ;;',
+            'esac',
             'case "$FAKE_RELEASE" in',
             '    404) echo \'{"message": "Not Found"}\'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;',
             '    ""|fail) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;',
@@ -75,10 +82,10 @@ class ReleaseAnnouncementTest extends TestCase
         ]));
         chmod(self::$dir . '/bin/gh', 0755);
 
-        // jq and curl, each logging the longest argument and the size of the
-        // environment it was given, whether an argument or the environment
+        // jq, curl and git, each logging the longest argument and the size of
+        // the environment it was given, whether an argument or the environment
         // held a secret, and, for curl, a post.
-        foreach (['jq', 'curl'] as $tool) {
+        foreach (['jq', 'curl', 'git'] as $tool) {
             $real = trim((string) shell_exec('command -v ' . $tool));
             file_put_contents(self::$dir . '/bin/' . $tool, implode("\n", [
                 '#!/bin/sh',
@@ -98,7 +105,7 @@ class ReleaseAnnouncementTest extends TestCase
 
         file_put_contents(self::$dir . '/packagist.json', json_encode(['packages' => ['langsys/langsys-php' => [
             ['version' => 'v2.3.1', 'version_normalized' => '2.3.1.0'],
-            ['version' => 'v2.4.0-beta1', 'version_normalized' => '2.4.0.0-beta1'],
+            ['version' => 'v2.4.0', 'version_normalized' => '2.4.0.0'],
         ]]]));
         file_put_contents(self::$dir . '/expect.json', json_encode(['token' => self::TOKEN, 'channel' => self::CHANNEL]));
 
@@ -293,6 +300,99 @@ PHP
     }
 
     /**
+     * A failed release run is reported once, with its run's page and the job
+     * that failed, whatever HEAD's markers say, [skip notification] included.
+     * The version appears once the run has one.
+     *
+     * @dataProvider failureProvider
+     */
+    public function testAFailedReleaseRunIsReportedOnce(?string $version, string $head, string $job, string $message): void
+    {
+        $run = $this->run_('fail', $this->failure($version, $head, $job));
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringNotContainsString('::warning::', $run['output']);
+        $this->assertStringContainsString('Reported the failed release of langsys/langsys-php in Langsys Logs', $run['output']);
+        $this->assertCount(1, $run['posts'], $run['output']);
+        $this->assertSame(['channel_id' => self::CHANNEL, 'message' => $message], json_decode($run['posts'][0]['body'], true));
+        $this->assertStringStartsWith('api repos/langsys/langsys-php/actions/runs/4242/attempts/2/jobs ', $run['gh'][0] ?? '');
+        $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
+        $this->assertContains('curl post', $run['calls'], 'The post went around the recorder.');
+        $this->assertSame([], preg_grep('/secret/', $run['calls']), 'A program the script ran was handed a secret.');
+    }
+
+    public function failureProvider(): array
+    {
+        $run = '[Run](https://github.com/langsys/langsys-php/actions/runs/4242)';
+
+        return [
+            'failing at its tests, before it has a version' => [
+                null, "Merge pull request #7\n\nThe description.\n\n[bump:minor]", 'CI / PHP 8.3 (ubuntu-latest)',
+                "**langsys/langsys-php** release failed\n$run · failed in CI / PHP 8.3 (ubuntu-latest)",
+            ],
+            'failing at its publish, with [skip notification] on HEAD' => [
+                '2.4.0', "Merge pull request #8\n\n[bump:minor] [skip notification]", 'Release',
+                "**langsys/langsys-php 2.4.0** release failed\n$run · failed in Release",
+            ],
+            'with [bump:none] beside a [version:X.Y.Z], which releases' => [
+                '3.0.0', "Merge pull request #9\n\n[version:3.0.0] [bump:none]", 'Release',
+                "**langsys/langsys-php 3.0.0** release failed\n$run · failed in Release",
+            ],
+        ];
+    }
+
+    /**
+     * A merge carrying [bump:none] releases nothing, so its failing run
+     * reports nothing.
+     */
+    public function testAFailedRunOfAMergeThatReleasesNothingIsNotReported(): void
+    {
+        $run = $this->run_('fail', $this->failure(null, "Merge pull request #10\n\nWaiting for the others.\n\n[bump:none]", 'CI / Syntax check'));
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringContainsString('HEAD carries [bump:none]', $run['output']);
+        $this->assertSame([], $run['posts']);
+        $this->assertSame([], $run['gh']);
+    }
+
+    /**
+     * A notice whose failed job cannot be read still goes out.
+     */
+    public function testAFailedRunWhoseJobsCannotBeReadIsStillReported(): void
+    {
+        $env = ['FAKE_JOBS' => ''] + $this->failure('2.4.0', 'Merge pull request #11', 'Release');
+        $run = $this->run_('fail', $env);
+
+        $this->assertCount(1, $run['posts'], $run['output']);
+        $this->assertSame(
+            "**langsys/langsys-php 2.4.0** release failed\n[Run](https://github.com/langsys/langsys-php/actions/runs/4242) · failed in the release run",
+            json_decode($run['posts'][0]['body'], true)['message']
+        );
+    }
+
+    /**
+     * The failure notice is handled as an announcement is: a problem is a
+     * warning that names no host and no token, and a dry run only prints.
+     */
+    public function testAFailureNoticeNeverFailsAndADryRunOnlyPrints(): void
+    {
+        $refused = $this->run_('fail', ['STATUS' => 500] + $this->failure('2.4.0', 'Merge pull request #12', 'Release'));
+        $this->assertSame(0, $refused['exit'], $refused['output']);
+        $this->assertStringContainsString('::warning::The failed release of langsys/langsys-php could not be reported in Langsys Logs', $refused['output']);
+        $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $refused['output']);
+
+        $unset = $this->run_('fail', ['MATTERMOST_BOT_TOKEN' => ''] + $this->failure('2.4.0', 'Merge pull request #12', 'Release'));
+        $this->assertSame(0, $unset['exit'], $unset['output']);
+        $this->assertStringContainsString('::warning::The Mattermost bot secrets MATTERMOST_BOT_TOKEN are not set, so the failed release was not reported in Langsys Logs', $unset['output']);
+        $this->assertSame([], $unset['posts']);
+
+        $dry = $this->run_('fail', ['DRY_RUN' => 'true'] + $this->failure('2.4.0', 'Merge pull request #12', 'Release'));
+        $this->assertSame(0, $dry['exit'], $dry['output']);
+        $this->assertSame([], $dry['posts']);
+        $this->assertSame('<MATTERMOST_BOT_CHANNEL_ID>', $this->printedPayload($dry['output'])['channel_id'] ?? null, $dry['output']);
+    }
+
+    /**
      * Pushing a tag publishes it on Packagist whether or not it has a GitHub
      * release: one without reads as a release with empty notes.
      */
@@ -385,59 +485,45 @@ PHP
     }
 
     /**
-     * The control: below the same cut notes, the links would sit in the code
-     * block the cut leaves open, as CommonMark reads the post. Mattermost's
-     * marked fork shows a block left open at the end of a post as plain text,
-     * so only CommonMark can show it.
+     * The control: below notes cut inside a fenced code block at the margin,
+     * or just after its closing fence, the links would sit in the block the
+     * cut leaves open, as CommonMark reads the post. A fence or paragraph in a
+     * list item makes no control: the links at the margin end the item.
+     * Mattermost's marked fork shows a block left open at the end of a post as
+     * plain text, so only CommonMark can show it.
+     *
+     * @dataProvider controlProvider
      */
-    public function testLinksBelowCutNotesWouldBeCode(): void
+    public function testLinksBelowCutNotesWouldBeCode(string $body, string $end): void
     {
         $this->needRenderers();
-        $message = $this->dryRunMessage($this->release('v2.3.1', "Intro\n```php\n" . str_repeat("echo 1;\n", 500)));
+        $message = $this->dryRunMessage($this->release('v2.3.1', $body));
         $above = self::HEADER . "\n" . self::LINKS . "\n\n";
         $this->assertStringStartsWith($above, $message);
+        $this->assertStringEndsWith($end, $message);
         $below = self::HEADER . "\n" . substr($message, strlen($above)) . "\n\n" . self::LINKS;
 
         $this->assertStringNotContainsString('<a href=', (string) (new \League\CommonMark\CommonMarkConverter())->convert($below));
     }
 
-    /**
-     * A pre-release is what Composer installs as one: its
-     * VersionParser::parseStability() finds a stability other than stable,
-     * whatever GitHub's flag says.
-     *
-     * @dataProvider versionProvider
-     */
-    public function testThePreReleaseMarkFollowsComposer(string $tag, bool $flagged, bool $marked): void
-    {
-        $message = $this->dryRunMessage($this->release($tag, 'Notes.', $flagged));
-
-        $this->assertStringStartsWith('**langsys/langsys-php ' . substr($tag, 1) . '**' . ($marked ? ' (pre-release)' : '') . " released\n", $message);
-    }
-
-    public function versionProvider(): array
+    public function controlProvider(): array
     {
         return [
-            'beta' => ['v2.4.0-beta1', false, true],
-            'beta, numbered with a dot' => ['v2.4.0-beta.1', false, true],
-            'RC' => ['v2.4.0-RC1', false, true],
-            'beta without a hyphen' => ['v2.4.0beta1', false, true],
-            'alpha' => ['v2.4.0-alpha', false, true],
-            'a' => ['v2.4.0a2', false, true],
-            'dev' => ['v2.4.0-dev', false, true],
-            'dev after a dot' => ['v2.4.0.dev', false, true],
-            'a patch in development' => ['v2.4.0-p1.dev', false, true],
-            'b' => ['v2.4.0-b2', false, true],
-            'beta with build metadata' => ['v2.4.0-beta1+build', false, true],
-            'stable' => ['v2.4.0', false, false],
-            'stable, though GitHub flags it' => ['v2.3.1', true, false],
-            'a patch' => ['v2.4.0-p1', false, false],
-            'a patch, spelled out' => ['v2.4.0-patch1', false, false],
-            'pl' => ['v2.4.0-pl2', false, false],
-            'build metadata' => ['v2.4.0+build.5', false, false],
-            'four parts' => ['v2.4.0.1', false, false],
-            'stable, spelled out' => ['v1.0.0-stable', false, false],
+            'inside a fenced code block at the margin' => ["Intro\n```php\n" . str_repeat("echo 1;\n", 500), "echo 1;\nech…"],
+            // 13 + 373 * 8 + 3 = 3,000 characters end on the closing fence.
+            'just after its closing fence' => ["Intro\n```php\n" . str_repeat("echo 1;\n", 373) . "```\nAfter the block " . str_repeat('word ', 100), "\n```…"],
         ];
+    }
+
+    /**
+     * Every version is a plain X.Y.Z, released from main (REL-2), so the
+     * header never marks one, whatever the tag or GitHub's flag says.
+     */
+    public function testTheHeaderNamesOnlyThePackageAndTheVersion(): void
+    {
+        $message = $this->dryRunMessage($this->release('v2.4.0-beta1', 'Notes.', true));
+
+        $this->assertStringStartsWith("**langsys/langsys-php 2.4.0-beta1** released\n", $message);
     }
 
     /**
@@ -586,16 +672,16 @@ PHP
      */
     public function testADryRunWithNoTagAnnouncesTheLatestRelease(): void
     {
-        $run = $this->run_($this->release('v2.4.0-beta1', 'Beta notes.'), ['DRY_RUN' => 'true', 'TAG' => '']);
+        $run = $this->run_($this->release('v2.4.0', 'Notes of 2.4.0.'), ['DRY_RUN' => 'true', 'TAG' => '']);
 
         $this->assertSame(0, $run['exit'], $run['output']);
-        $this->assertSame(['api repos/langsys/langsys-php/releases/latest', 'api repos/langsys/langsys-php/releases/tags/v2.4.0-beta1'], $run['gh']);
-        $this->assertStringContainsString('Packagist lists langsys/langsys-php v2.4.0-beta1', $run['output']);
+        $this->assertSame(['api repos/langsys/langsys-php/releases/latest', 'api repos/langsys/langsys-php/releases/tags/v2.4.0'], $run['gh']);
+        $this->assertStringContainsString('Packagist lists langsys/langsys-php v2.4.0', $run['output']);
         $this->assertStringNotContainsString('::warning::', $run['output']);
         $this->assertSame(
-            "**langsys/langsys-php 2.4.0-beta1** (pre-release) released\n"
-            . '[Packagist](https://packagist.org/packages/langsys/langsys-php#v2.4.0-beta1) · [Release notes](https://github.com/langsys/langsys-php/releases/tag/v2.4.0-beta1)'
-            . "\n\nBeta notes.",
+            "**langsys/langsys-php 2.4.0** released\n"
+            . '[Packagist](https://packagist.org/packages/langsys/langsys-php#v2.4.0) · [Release notes](https://github.com/langsys/langsys-php/releases/tag/v2.4.0)'
+            . "\n\nNotes of 2.4.0.",
             $this->printedPayload($run['output'])['message']
         );
     }
@@ -697,13 +783,17 @@ PHP
     }
 
     /**
-     * The notes never pass through the workflow, where an expression would
-     * paste them into the step's environment or its shell.
+     * The notes, and the commit messages and description they come from,
+     * never pass through a workflow, where an expression would paste them
+     * into a step's environment or its shell.
      */
     public function testNoExpressionHandsTheNotesToTheStep(): void
     {
-        foreach (['announce-release.yml', 'ci.yml'] as $file) {
-            $this->assertDoesNotMatchRegularExpression('/event\.release|\.body\b/', $this->workflowText($file), $file);
+        $files = array_map('basename', glob($this->root() . '/.github/workflows/*.yml'));
+        $this->assertContains('release.yml', $files);
+        foreach ($files as $file) {
+            $text = $this->workflowText($file);
+            $this->assertDoesNotMatchRegularExpression('/event\.release|\.body\b|head_commit|event\.commits|pull_request\.(title|body)/', $text, $file);
         }
     }
 
@@ -734,17 +824,21 @@ PHP
     }
 
     /**
-     * CI runs the dry run against the latest release on every push and pull
-     * request, handed no secret, and fails when it fails.
+     * CI runs the dry run against the latest release on every pull request
+     * and, called from the release run, on every merge, handed no secret, and
+     * fails when it fails.
      */
-    public function testCiRunsTheDryRunOnEveryPushAndPullRequest(): void
+    public function testCiRunsTheDryRunOnEveryMergeAndPullRequest(): void
     {
         $ci = $this->workflow('ci.yml');
         $job = $ci['jobs']['announce-dry-run'];
         $step = $this->scriptStep($job);
+        $caller = $this->workflow('release.yml')['jobs']['ci'];
 
-        $this->assertContains('main', $ci['on']['push']['branches']);
         $this->assertArrayHasKey('pull_request', $ci['on']);
+        $this->assertArrayHasKey('workflow_call', $ci['on']);
+        $this->assertSame('./.github/workflows/ci.yml', $caller['uses'] ?? null);
+        $this->assertSame('inherit', $caller['secrets'] ?? null);
         $this->assertSame(['contents' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $job);
         $this->assertArrayNotHasKey('continue-on-error', $job);
@@ -756,6 +850,61 @@ PHP
             'PACKAGE' => $this->packageName(),
             'DRY_RUN' => 'true',
             'PACKAGIST_WAIT' => '0',
+        ], $step['env']);
+        $this->assertTheScriptReads(array_keys($step['env']));
+    }
+
+    /**
+     * The release run announces the version it made, after the tag and the
+     * release, only when they succeeded and HEAD's markers allow it. The
+     * step never fails the release, and its time limit outlasts the wait for
+     * Packagist. It is handed each secret under the name the script reads.
+     */
+    public function testTheReleaseRunAnnouncesTheVersionItMade(): void
+    {
+        $job = $this->workflow('release.yml')['jobs']['release'];
+        $step = $this->scriptStep($job);
+        $runs = array_map(function ($step) {
+            return $step['run'] ?? null;
+        }, $job['steps']);
+        preg_match('/\$\{PACKAGIST_WAIT:-(\d+)\}/', $this->script(), $wait);
+
+        $this->assertGreaterThan(array_search('bash .github/scripts/publish-release.sh', $runs, true), array_search('bash .github/scripts/announce-release.sh', $runs, true));
+        $this->assertSame("steps.plan.outputs.release == 'true' && steps.plan.outputs.notify == 'true'", $step['if'] ?? null);
+        $this->assertSame('true', $step['continue-on-error'] ?? null);
+        $this->assertArrayNotHasKey('continue-on-error', $job);
+        $this->assertArrayNotHasKey('timeout-minutes', $job);
+        $this->assertGreaterThan((int) $wait[1], 60 * (int) ($step['timeout-minutes'] ?? 0));
+        $this->assertSameVariables($this->secretsGiven() + [
+            'GH_TOKEN' => '${{ github.token }}',
+            'PACKAGE' => $this->packageName(),
+            'TAG' => '${{ steps.plan.outputs.tag }}',
+        ], $step['env']);
+        $this->assertTheScriptReads(array_keys($step['env']));
+    }
+
+    /**
+     * The failure notice runs only when a merge's run failed, never on a
+     * pull request or a manual run, and never fails anything itself. It
+     * reads which job failed from the run, and is handed each secret under
+     * the name the script reads.
+     */
+    public function testTheFailureNoticeRunsOnlyWhenAReleaseRunFailed(): void
+    {
+        $job = $this->workflow('release.yml')['jobs']['failure-notice'];
+        $step = $this->scriptStep($job);
+
+        $this->assertSame(['ci', 'release'], $job['needs']);
+        $this->assertSame("failure() && github.event_name == 'push'", $job['if'] ?? null);
+        $this->assertSame(['contents' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
+        $this->assertArrayNotHasKey('if', $step);
+        $this->assertSame('true', $step['continue-on-error'] ?? null);
+        $this->assertIsNumeric($step['timeout-minutes'] ?? null);
+        $this->assertSameVariables($this->secretsGiven() + [
+            'GH_TOKEN' => '${{ github.token }}',
+            'PACKAGE' => $this->packageName(),
+            'NOTICE' => 'failure',
+            'VERSION' => '${{ needs.release.outputs.version }}',
         ], $step['env']);
         $this->assertTheScriptReads(array_keys($step['env']));
     }
@@ -818,6 +967,41 @@ PHP
         ];
     }
 
+    /** What a real run is handed for each secret. */
+    private function secretsGiven(): array
+    {
+        $given = [];
+        foreach (['MATTERMOST_BASE_URL', 'MATTERMOST_BOT_TOKEN', 'MATTERMOST_BOT_CHANNEL_ID'] as $name) {
+            $given[$name] = "\${{ secrets.$name }}";
+        }
+
+        return $given;
+    }
+
+    /**
+     * What the failure notice is handed: the run's id and attempt, its jobs
+     * as GitHub lists them with $failed failed, and HEAD's message.
+     */
+    private function failure(?string $version, string $head, string $failed): array
+    {
+        $jobs = self::$dir . '/jobs.json';
+        file_put_contents($jobs, json_encode(['total_count' => 3, 'jobs' => [
+            ['name' => 'CI / Syntax check', 'conclusion' => 'success'],
+            ['name' => $failed, 'conclusion' => 'failure'],
+            ['name' => 'Failure notice', 'conclusion' => null],
+        ]]));
+
+        return [
+            'NOTICE' => 'failure',
+            'VERSION' => $version,
+            'TAG' => null,
+            'GITHUB_RUN_ID' => '4242',
+            'GITHUB_RUN_ATTEMPT' => '2',
+            'FAKE_JOBS' => $jobs,
+            'HEAD' => $head,
+        ];
+    }
+
     /** What a dry run is handed for each secret. */
     private function secretsSet(): array
     {
@@ -833,7 +1017,9 @@ PHP
      * Run the script as the workflow does. $release is what the stand-in gh
      * serves: a release, '404' for a tag with none, or 'fail'. Mattermost
      * answers with STATUS (201 to the exact post unless given), or does not
-     * listen for 'closed'. A variable given as null is not set.
+     * listen for 'closed'. A variable given as null is not set. HEAD, when
+     * given, is the message of the one commit of a repository the script
+     * runs in.
      *
      * @param array|string $release
      * @return array{exit: int, output: string, posts: array, calls: string[], gh: string[]}
@@ -877,11 +1063,24 @@ PHP
             return $value !== null;
         });
 
+        // HEAD, when given, is the message of the one commit of a repository
+        // the script runs in.
+        $cwd = self::$dir;
+        if (isset($env['HEAD'])) {
+            $cwd = self::$dir . '/repo';
+            exec('rm -rf ' . escapeshellarg($cwd));
+            mkdir($cwd);
+            file_put_contents(self::$dir . '/head.msg', $env['HEAD']);
+            exec('cd ' . escapeshellarg($cwd) . ' && git init -q && git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty --cleanup=verbatim -F ' . escapeshellarg(self::$dir . '/head.msg') . ' 2>&1', $out, $status);
+            $this->assertSame(0, $status, implode("\n", $out));
+            unset($env['HEAD']);
+        }
+
         $process = proc_open(
             ['bash', $this->root() . '/.github/scripts/announce-release.sh'],
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]],
             $pipes,
-            self::$dir,
+            $cwd,
             $env
         );
 
@@ -1028,116 +1227,6 @@ PHP
 
     private function workflow(string $name): array
     {
-        return self::readYaml($this->workflowText($name));
-    }
-
-    // A reader for the YAML these workflows use: block mappings and
-    // sequences, `|` and `>` block scalars, quoted and plain scalars and flow
-    // sequences. Values stay strings. A line it cannot read throws.
-
-    private static function readYaml(string $yaml): array
-    {
-        $lines = explode("\n", str_replace("\r", '', $yaml));
-        $i = 0;
-        $first = self::nextLine($lines, 0);
-
-        return self::yamlBlock($lines, $i, $first === null ? 0 : self::indentOf($lines[$first]));
-    }
-
-    private static function nextLine(array $lines, int $i): ?int
-    {
-        for ($n = count($lines); $i < $n; $i++) {
-            $text = ltrim($lines[$i]);
-            if ($text !== '' && $text[0] !== '#') {
-                return $i;
-            }
-        }
-
-        return null;
-    }
-
-    private static function indentOf(string $line): int
-    {
-        return strlen($line) - strlen(ltrim($line, ' '));
-    }
-
-    private static function yamlBlock(array &$lines, int &$i, int $indent): array
-    {
-        $first = self::nextLine($lines, $i);
-        $sequence = $first !== null && preg_match('/^- |^-$/', ltrim($lines[$first]));
-        $out = [];
-
-        while (($j = self::nextLine($lines, $i)) !== null && self::indentOf($lines[$j]) === $indent) {
-            $text = substr($lines[$j], $indent);
-
-            if ($sequence) {
-                if (!preg_match('/^- ?(.*)$/', $text, $m)) {
-                    break;
-                }
-                if (preg_match('/^[^\'"\[{\s][^:]*:( |$)/', $m[1])) {
-                    $lines[$j] = str_repeat(' ', $indent + 2) . $m[1];
-                    $i = $j;
-                    $out[] = self::yamlBlock($lines, $i, $indent + 2);
-                } else {
-                    $i = $j + 1;
-                    $out[] = self::yamlScalar($m[1]);
-                }
-                continue;
-            }
-
-            if (!preg_match('/^([^:\s][^:]*):(?:\s+(.*))?$/', $text, $m)) {
-                throw new \RuntimeException('A line this reader cannot read: ' . $lines[$j]);
-            }
-            $key = trim($m[1], '\'"');
-            $rest = isset($m[2]) ? trim($m[2]) : '';
-            $i = $j + 1;
-
-            if ($rest === '') {
-                $k = self::nextLine($lines, $i);
-                $child = $k === null ? -1 : self::indentOf($lines[$k]);
-                $listHere = $k !== null && $child === $indent && preg_match('/^- /', ltrim($lines[$k]));
-                $out[$key] = $child > $indent || $listHere ? self::yamlBlock($lines, $i, $child) : null;
-            } elseif (preg_match('/^[|>][-+]?$/', $rest)) {
-                $body = [];
-                for ($n = count($lines); $i < $n && (trim($lines[$i]) === '' || self::indentOf($lines[$i]) > $indent); $i++) {
-                    $body[] = $lines[$i];
-                }
-                while ($body && trim(end($body)) === '') {
-                    array_pop($body);
-                }
-                $cut = min(array_map(function ($line) {
-                    return trim($line) === '' ? PHP_INT_MAX : self::indentOf($line);
-                }, $body ?: ['']));
-                $out[$key] = implode("\n", array_map(function ($line) use ($cut) {
-                    return (string) substr($line, $cut);
-                }, $body));
-            } else {
-                $out[$key] = self::yamlScalar($rest);
-            }
-        }
-
-        return $out;
-    }
-
-    /** @return string|array|null */
-    private static function yamlScalar(string $text)
-    {
-        $text = trim($text);
-        if ($text === '') {
-            return null;
-        }
-        if ($text[0] === "'") {
-            return str_replace("''", "'", substr($text, 1, strrpos($text, "'") - 1));
-        }
-        if ($text[0] === '"') {
-            return json_decode(substr($text, 0, strrpos($text, '"') + 1));
-        }
-        if ($text[0] === '[') {
-            $items = array_filter(array_map('trim', explode(',', substr($text, 1, strrpos($text, ']') - 1))), 'strlen');
-
-            return array_values(array_map([self::class, 'yamlScalar'], $items));
-        }
-
-        return trim(preg_replace('/\s+#.*$/', '', $text));
+        return WorkflowYaml::read($this->workflowText($name));
     }
 }
