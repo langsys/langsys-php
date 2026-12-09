@@ -1,0 +1,38 @@
+name: Release announcement (dry run)
+
+# Prints the message .github/scripts/announce-release.sh would post for a
+# version in the Langsys Logs channel in Mattermost (spec rule REL-1), without
+# posting it. Run it by hand from the Actions tab with the version's tag. CI
+# runs the same dry run against the latest release on every push and pull
+# request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version's tag, as v2.3.1
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Announcement (dry run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # A dry run is handed only whether each secret is set, never a value.
+      # It waits up to ten minutes for Packagist to list the version.
+      - name: Print the version's announcement
+        timeout-minutes: 15
+        env:
+          HAS_MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL != '' }}
+          HAS_MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN != '' }}
+          HAS_MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID != '' }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: langsys/langsys-php
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: 'true'
+        run: bash .github/scripts/announce-release.sh

@@ -143,3 +143,27 @@ jobs:
             php -l "$file" > /dev/null || status=1
           done < <(find src tests -name '*.php')
           exit $status
+
+  # A real announcement swallows its own failures, so a broken step would show
+  # only as a missing post. Every CI run builds the latest release's
+  # announcement instead, printing it, and fails if the step could not have
+  # posted it. tests/Release covers the script's other cases on every PHP leg.
+  announce-dry-run:
+    name: Release announcement (dry run)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Handed only whether each secret is set, never a value.
+      - name: Print the latest release's announcement
+        timeout-minutes: 5
+        env:
+          HAS_MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL != '' }}
+          HAS_MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN != '' }}
+          HAS_MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID != '' }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: langsys/langsys-php
+          DRY_RUN: 'true'
+          PACKAGIST_WAIT: '0'
+        run: bash .github/scripts/announce-release.sh
