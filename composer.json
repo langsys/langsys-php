@@ -33,6 +33,7 @@
         }
     },
     "require-dev": {
+        "league/commonmark": "^2.4",
         "phpunit/phpunit": "^9.0"
     },
     "minimum-stability": "stable",
