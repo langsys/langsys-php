@@ -34,6 +34,9 @@ class ReleaseAnnouncementTest extends TestCase
     private const TOKEN = 'bot-token-SECRET-7f3a';
     private const CHANNEL = 'channel-SECRET-7f3a';
 
+    /** Notes holding what would break a JSON or shell string they were pasted into. */
+    private const RISKY = "Quotes \" ' and `ticks` \$(touch /tmp/langsys-pwned) \${HOME} \\ %s\r\nLine two\r\n";
+
     /** @var string */
     private static $dir;
     /** @var resource|null */
@@ -56,10 +59,13 @@ class ReleaseAnnouncementTest extends TestCase
         self::$dir = sys_get_temp_dir() . '/langsys-announce-' . getmypid() . '-' . mt_rand();
         mkdir(self::$dir . '/bin', 0777, true);
 
-        // gh, serving $FAKE_RELEASE's file, a 404 for "404", or failing.
+        // gh, serving $FAKE_RELEASE's file, a 404 for "404", or failing, and
+        // recording whether a secret reached its environment. Every tool the
+        // stand-ins run themselves is named by its full path.
         file_put_contents(self::$dir . '/bin/gh', implode("\n", [
             '#!/bin/sh',
             'echo "$*" >> "$GH_LOG"',
+            self::secretInEnvironment('gh'),
             'case "$FAKE_RELEASE" in',
             '    404) echo \'{"message": "Not Found"}\'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;',
             '    ""|fail) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;',
@@ -70,7 +76,8 @@ class ReleaseAnnouncementTest extends TestCase
         chmod(self::$dir . '/bin/gh', 0755);
 
         // jq and curl, each logging the longest argument and the size of the
-        // environment it was given, and whether an argument held the token.
+        // environment it was given, whether an argument or the environment
+        // held a secret, and, for curl, a post.
         foreach (['jq', 'curl'] as $tool) {
             $real = trim((string) shell_exec('command -v ' . $tool));
             file_put_contents(self::$dir . '/bin/' . $tool, implode("\n", [
@@ -78,9 +85,11 @@ class ReleaseAnnouncementTest extends TestCase
                 'longest=0',
                 'for a in "$@"; do',
                 '    [ "${#a}" -gt "$longest" ] && longest=${#a}',
-                '    case "$a" in *' . self::TOKEN . '*) echo "' . $tool . ' token" >> "$CALLS_LOG" ;; esac',
+                '    case "$a" in *' . self::SECRET . '*|*' . strtolower(self::SECRET) . '*) echo "' . $tool . ' secret in an argument" >> "$CALLS_LOG" ;; esac',
+                '    [ "$a" = --data-binary ] && echo "' . $tool . ' post" >> "$CALLS_LOG"',
                 'done',
-                'echo "' . $tool . ' $longest $(env | wc -c | tr -d \' \')" >> "$CALLS_LOG"',
+                self::secretInEnvironment($tool),
+                'echo "' . $tool . ' $longest $(/usr/bin/env | /usr/bin/wc -c | /usr/bin/tr -d \' \')" >> "$CALLS_LOG"',
                 'exec ' . escapeshellarg($real) . ' "$@"',
                 '',
             ]));
@@ -94,7 +103,8 @@ class ReleaseAnnouncementTest extends TestCase
         file_put_contents(self::$dir . '/expect.json', json_encode(['token' => self::TOKEN, 'channel' => self::CHANNEL]));
 
         // Mattermost answers 201 only to the exact post, 400 to anything else;
-        // a path starting /sNNN answers NNN, for a server that refuses.
+        // a path starting /sNNN answers NNN, for a server that refuses. Under
+        // /late, Packagist lists no version on its first read.
         file_put_contents(self::$dir . '/router.php', <<<'PHP'
 <?php
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
@@ -119,8 +129,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && preg_match('#^/s(\d{3})/#', $path, 
     echo '{"id": "post"}';
     return true;
 }
-if ($path === '/p2/langsys/langsys-php.json') {
+if (preg_match('#^(/late)?/p2/langsys/langsys-php\.json$#', $path, $m)) {
     header('Content-Type: application/json');
+    if (!empty($m[1])) {
+        $reads = (int) @file_get_contents(__DIR__ . '/late.count') + 1;
+        file_put_contents(__DIR__ . '/late.count', (string) $reads);
+        if ($reads < 2) {
+            echo '{"packages": {"langsys/langsys-php": []}}';
+            return true;
+        }
+    }
     readfile(__DIR__ . '/packagist.json');
     return true;
 }
@@ -130,7 +148,9 @@ PHP
         );
 
         self::$port = self::freePort();
-        self::$closedPort = self::freePort();
+        do {
+            self::$closedPort = self::freePort();
+        } while (self::$closedPort === self::$port);
         self::$server = proc_open(
             [PHP_BINARY, '-S', '127.0.0.1:' . self::$port, self::$dir . '/router.php'],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
@@ -161,20 +181,18 @@ PHP
             self::$silent = null;
         }
         if (self::$dir && is_dir(self::$dir)) {
-            foreach (array_merge(glob(self::$dir . '/bin/*'), glob(self::$dir . '/*.*')) as $file) {
-                unlink($file);
-            }
-            rmdir(self::$dir . '/bin');
-            rmdir(self::$dir);
+            exec('rm -rf ' . escapeshellarg(self::$dir));
         }
     }
 
     protected function setUp(): void
     {
         if (self::toolsArePresent()) {
-            foreach (['posts.log', 'calls.log', 'gh.log'] as $log) {
+            foreach (['posts.log', 'calls.log', 'gh.log', 'late.count'] as $log) {
                 @unlink(self::$dir . '/' . $log);
             }
+            exec('rm -rf ' . escapeshellarg(self::$dir . '/tmp'));
+            mkdir(self::$dir . '/tmp');
 
             return;
         }
@@ -203,7 +221,75 @@ PHP
             json_decode($run['posts'][0]['body'], true)
         );
         $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
-        $this->assertNotContains('curl token', $run['calls'], 'The token was passed to curl as an argument.');
+        $this->assertContains('curl post', $run['calls'], 'The post went around the recorder.');
+        $this->assertSame([], preg_grep('/secret/', $run['calls']), 'A program the script ran was handed a secret.');
+    }
+
+    /**
+     * A real run is the default: a caller that sets no DRY_RUN posts.
+     */
+    public function testARunWithoutDryRunPosts(): void
+    {
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), ['DRY_RUN' => null]);
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringNotContainsString('::warning::', $run['output']);
+        $this->assertCount(1, $run['posts']);
+    }
+
+    /**
+     * The script polls: a version Packagist lists only on a later read is
+     * announced once it does.
+     */
+    public function testAVersionPackagistListsOnALaterReadIsAnnounced(): void
+    {
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), [
+            'PACKAGIST_REPO' => 'http://127.0.0.1:' . self::$port . '/late',
+            'PACKAGIST_WAIT' => '10',
+            'PACKAGIST_POLL' => '1',
+        ]);
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringContainsString('Packagist lists langsys/langsys-php v2.3.1', $run['output']);
+        $this->assertSame('2', file_get_contents(self::$dir . '/late.count'));
+        $this->assertCount(1, $run['posts']);
+    }
+
+    /**
+     * A Mattermost that accepts the connection and never answers ends the
+     * post at its timeout, with a warning.
+     */
+    public function testAMattermostThatNeverAnswersEndsThePostAtItsTimeout(): void
+    {
+        $port = substr(self::$silentAddress, strrpos(self::$silentAddress, ':') + 1);
+        $start = microtime(true);
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), [
+            'MATTERMOST_BASE_URL' => 'http://' . strtolower(self::SECRET) . '.localhost:' . $port . '/s201/' . self::SECRET . '/api/v4',
+            'MATTERMOST_TIMEOUT' => '1',
+        ]);
+
+        $this->assertLessThan(10.0, microtime(true) - $start);
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringContainsString('::warning::langsys/langsys-php v2.3.1 could not be posted to Langsys Logs', $run['output']);
+        $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
+    }
+
+    /**
+     * A real run that lacks a secret says so at once, before waiting for
+     * Packagist.
+     */
+    public function testARealRunWithoutASecretWarnsBeforeWaiting(): void
+    {
+        $start = microtime(true);
+        $run = $this->run_($this->release('v9.9.9', 'Notes.'), [
+            'MATTERMOST_BOT_TOKEN' => '',
+            'PACKAGIST_WAIT' => '20',
+            'PACKAGIST_POLL' => '1',
+        ]);
+
+        $this->assertLessThan(5.0, microtime(true) - $start);
+        $this->assertStringContainsString('::warning::The Mattermost bot secrets MATTERMOST_BOT_TOKEN are not set', $run['output']);
+        $this->assertSame([], $run['posts']);
     }
 
     /**
@@ -366,6 +452,7 @@ PHP
 
         $this->assertSame(0, $run['exit'], $run['output']);
         $this->assertStringContainsString('::warning::' . $warning, $run['output']);
+        $this->assertDoesNotMatchRegularExpression('/^::error::/m', $run['output']);
         $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
         $this->assertCount($postsSent, $run['posts']);
     }
@@ -396,6 +483,9 @@ PHP
             ],
             'the release cannot be read' => ['fail', ['TAG' => 'v2.3.1'], 'The release of v2.3.1 could not be read, so the version was not announced', 0],
             'no tag is given' => [$release, ['TAG' => ''], 'No tag was given, so the version was not announced', 0],
+            'a tag that is not a version\'s, such as one with a line break' => [$release, ['TAG' => "v1\n::error::x"], 'The tag given is not a version tag, so the version was not announced', 0],
+            'no package is given' => [$release, ['PACKAGE' => null], 'PACKAGE is not set, so the version was not announced', 0],
+            'no repository is given' => [$release, ['GITHUB_REPOSITORY' => null], 'GITHUB_REPOSITORY is not set, so the version was not announced', 0],
         ];
     }
 
@@ -446,6 +536,7 @@ PHP
 
         $this->assertSame(1, $run['exit'], $run['output']);
         $this->assertStringContainsString('::error::' . $error, $run['output']);
+        $this->assertDoesNotMatchRegularExpression('/^::error::x/m', $run['output']);
     }
 
     public function dryRunFailureProvider(): array
@@ -453,6 +544,7 @@ PHP
         return [
             'the tag\'s release cannot be read' => ['fail', ['TAG' => 'v2.3.1'], 'The release of v2.3.1 could not be read'],
             'the latest release cannot be read' => ['fail', ['TAG' => ''], 'The latest release could not be read'],
+            'a tag that is not a version\'s, such as one with a line break' => ['fail', ['TAG' => "v1\n::error::x"], 'The tag given is not a version tag'],
         ];
     }
 
@@ -489,14 +581,17 @@ PHP
     }
 
     /**
-     * With no tag, as in CI, a dry run announces the latest release.
+     * With no tag, as in CI, a dry run announces the latest release, read
+     * by its tag as a real run reads a release.
      */
     public function testADryRunWithNoTagAnnouncesTheLatestRelease(): void
     {
         $run = $this->run_($this->release('v2.4.0-beta1', 'Beta notes.'), ['DRY_RUN' => 'true', 'TAG' => '']);
 
         $this->assertSame(0, $run['exit'], $run['output']);
-        $this->assertSame(['api repos/langsys/langsys-php/releases/latest'], $run['gh']);
+        $this->assertSame(['api repos/langsys/langsys-php/releases/latest', 'api repos/langsys/langsys-php/releases/tags/v2.4.0-beta1'], $run['gh']);
+        $this->assertStringContainsString('Packagist lists langsys/langsys-php v2.4.0-beta1', $run['output']);
+        $this->assertStringNotContainsString('::warning::', $run['output']);
         $this->assertSame(
             "**langsys/langsys-php 2.4.0-beta1** (pre-release) released\n"
             . '[Packagist](https://packagist.org/packages/langsys/langsys-php#v2.4.0-beta1) · [Release notes](https://github.com/langsys/langsys-php/releases/tag/v2.4.0-beta1)'
@@ -534,10 +629,9 @@ PHP
      */
     public function testNotesBeyondWhatOneArgumentHoldsArriveIntact(): void
     {
-        $risky = "Quotes \" ' and `ticks` \$(touch /tmp/langsys-pwned) \${HOME} \\ %s\r\nLine two\r\n";
-        $kept = str_replace("\r", '', $risky);
+        $kept = str_replace("\r", '', self::RISKY);
         $start = microtime(true);
-        $run = $this->run_($this->release('v2.3.1', $risky . str_repeat('é', 70000)));
+        $run = $this->run_($this->release('v2.3.1', self::RISKY . str_repeat('é', 70000)));
 
         $this->assertLessThan(10.0, microtime(true) - $start);
         $this->assertSame(0, $run['exit'], $run['output']);
@@ -548,10 +642,11 @@ PHP
         );
         $this->assertFileDoesNotExist('/tmp/langsys-pwned');
 
-        $this->assertNotEmpty($run['calls']);
-        foreach ($run['calls'] as $call) {
-            list($tool, $longest, $environment) = explode(' ', $call . ' 0 0');
-            $this->assertLessThan(16384, (int) $longest, "$tool was given the notes as an argument.");
+        $sizes = preg_grep('/^\w+ \d+ \d+$/', $run['calls']);
+        $this->assertNotEmpty($sizes);
+        foreach ($sizes as $call) {
+            list($tool, $longest, $environment) = explode(' ', $call);
+            $this->assertLessThan(4096, (int) $longest, "$tool was given the notes as an argument.");
             $this->assertLessThan(65536, (int) $environment, "$tool was given the notes in its environment.");
         }
     }
@@ -561,7 +656,7 @@ PHP
      */
     public function testNotesPastedIntoJsonByHandBreakIt(): void
     {
-        $this->assertNull(json_decode('{"message": "' . "Quotes \" ' and `ticks`\r\nLine two" . '"}', true));
+        $this->assertNull(json_decode('{"message": "' . self::RISKY . str_repeat('é', 70000) . '"}', true));
     }
 
     /**
@@ -650,6 +745,7 @@ PHP
 
         $this->assertContains('main', $ci['on']['push']['branches']);
         $this->assertArrayHasKey('pull_request', $ci['on']);
+        $this->assertSame(['contents' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $job);
         $this->assertArrayNotHasKey('continue-on-error', $job);
         $this->assertArrayNotHasKey('if', $step);
@@ -679,6 +775,12 @@ PHP
         }
 
         return true;
+    }
+
+    /** A stand-in's line recording that a secret reached its environment. */
+    private static function secretInEnvironment(string $tool): string
+    {
+        return '/usr/bin/env | /usr/bin/grep -qi ' . escapeshellarg(self::SECRET) . ' && echo "' . $tool . ' secret in its environment" >> "$CALLS_LOG"';
     }
 
     private static function freePort(): int
@@ -731,7 +833,7 @@ PHP
      * Run the script as the workflow does. $release is what the stand-in gh
      * serves: a release, '404' for a tag with none, or 'fail'. Mattermost
      * answers with STATUS (201 to the exact post unless given), or does not
-     * listen for 'closed'.
+     * listen for 'closed'. A variable given as null is not set.
      *
      * @param array|string $release
      * @return array{exit: int, output: string, posts: array, calls: string[], gh: string[]}
@@ -769,7 +871,11 @@ PHP
             'DRY_RUN' => 'false',
             'PACKAGIST_REPO' => 'http://127.0.0.1:' . self::$port,
             'PACKAGIST_WAIT' => '0',
+            'TMPDIR' => self::$dir . '/tmp',
         ];
+        $env = array_filter($env, function ($value) {
+            return $value !== null;
+        });
 
         $process = proc_open(
             ['bash', $this->root() . '/.github/scripts/announce-release.sh'],
@@ -798,6 +904,7 @@ PHP
         }
         fclose($pipes[1]);
         $exit = proc_close($process);
+        $this->assertSame([], array_values(array_diff(scandir(self::$dir . '/tmp'), ['.', '..'])), 'The run left files behind, the token among them.');
 
         $posts = [];
         foreach ($this->takeLog('posts.log') as $line) {

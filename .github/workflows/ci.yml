@@ -151,6 +151,8 @@ jobs:
   announce-dry-run:
     name: Release announcement (dry run)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@v4

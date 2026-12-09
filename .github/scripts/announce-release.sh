@@ -8,9 +8,12 @@
 #   PACKAGE          the Composer package, as langsys/langsys-php
 #   GITHUB_REPOSITORY, GH_TOKEN  to read the tag's release with gh
 #   DRY_RUN          "true" prints the payload instead of posting it
+#                    ("false")
 #   MATTERMOST_BASE_URL, MATTERMOST_BOT_TOKEN, MATTERMOST_BOT_CHANNEL_ID
 #                    for a real run: the server's API root (ending in
 #                    /api/v4), the bot's token and the channel; never printed
+#   MATTERMOST_TIMEOUT
+#                    seconds for the post (30)
 #   HAS_MATTERMOST_BASE_URL, HAS_MATTERMOST_BOT_TOKEN,
 #   HAS_MATTERMOST_BOT_CHANNEL_ID
 #                    for a dry run, which is never handed the values: "true"
@@ -28,6 +31,12 @@
 # list, is only reported.
 set -u -o pipefail
 umask 077
+DRY_RUN=${DRY_RUN:-false}
+
+# The three secrets stay in this shell's own variables: no program it runs
+# inherits them, and none is handed one as an argument, which the process
+# list shows.
+export -n MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID
 
 fail() {
     if [ "$DRY_RUN" = "true" ]; then
@@ -38,19 +47,40 @@ fail() {
     exit 0
 }
 
-work=$(mktemp -d) || fail "No working folder could be made"
+for name in PACKAGE GITHUB_REPOSITORY; do
+    [ -n "${!name:-}" ] || fail "$name is not set"
+done
+
+# The secrets that are not set, by name. A dry run is told only whether each
+# is set. A real run that lacks one stops here, before any waiting.
+missing=""
+for name in MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID; do
+    if [ "$DRY_RUN" = "true" ]; then
+        has="HAS_$name"
+        [ "${!has:-}" = "true" ] || missing="${missing:+$missing, }$name"
+    else
+        [ -n "${!name:-}" ] || missing="${missing:+$missing, }$name"
+    fi
+done
+[ "$DRY_RUN" = "true" ] || [ -z "$missing" ] || fail "The Mattermost bot secrets $missing are not set"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/langsys-announce.XXXXXX") || fail "No working folder could be made"
 trap 'rm -rf "$work"' EXIT
 
-# The release goes from gh to a file, and from the file to jq: never through
-# a variable or an argument, which Linux refuses over 128 KiB, while notes can
-# hold 125,000 characters.
+# A dry run without a tag takes the latest release's.
 if [ -z "${TAG:-}" ]; then
     [ "$DRY_RUN" = "true" ] || fail "No tag was given"
-    gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$work/found.json" 2> /dev/null \
+    gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$work/latest.json" 2> /dev/null \
         || fail "The latest release could not be read"
-    TAG=$(jq -r '.tag_name // empty' "$work/found.json")
+    TAG=$(jq -r '.tag_name // empty' "$work/latest.json")
     [ -n "$TAG" ] || fail "The latest release could not be read"
 fi
+
+# Only a version's name goes on: a line break in a tag given by hand never
+# reaches a log line, where it could start a workflow command.
+case "$TAG" in
+    *[!A-Za-z0-9._+-]*) fail "The tag given is not a version tag" ;;
+esac
 
 # Each read is bounded and never retried, so a Packagist that never answers
 # ends in the warning below, within the step's time limit.
@@ -73,12 +103,12 @@ done
 [ "$on_packagist" = true ] && echo "Packagist lists $PACKAGE $TAG"
 
 # The tag's release gives the notes. A tag with no release reads as a release
-# with empty notes.
-if [ ! -s "$work/found.json" ]; then
-    if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$work/found.json" 2> "$work/gh.err"; then
-        grep -q 'HTTP 404' "$work/gh.err" || fail "The release of $TAG could not be read"
-        echo '{}' > "$work/found.json"
-    fi
+# with empty notes. The release goes from gh to a file, and from the file to
+# jq: never through a variable or an argument, which Linux refuses over
+# 128 KiB, while notes can hold 125,000 characters.
+if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$work/found.json" 2> "$work/gh.err"; then
+    grep -q 'HTTP 404' "$work/gh.err" || fail "The release of $TAG could not be read"
+    echo '{}' > "$work/found.json"
 fi
 jq --arg tag "$TAG" '{release: (. + {tag_name: $tag})}' "$work/found.json" > "$work/release.json" \
     || fail "The release of $TAG could not be read"
@@ -129,18 +159,6 @@ jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" '
     )}' "$work/release.json" > "$work/payload.json" && [ -s "$work/payload.json" ] \
     || fail "The message for $PACKAGE $TAG could not be built"
 
-# The secrets that are not set, by name. A dry run is told only whether each
-# is set.
-missing=""
-for name in MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID; do
-    if [ "$DRY_RUN" = "true" ]; then
-        has="HAS_$name"
-        [ "${!has:-}" = "true" ] || missing="${missing:+$missing, }$name"
-    else
-        [ -n "${!name:-}" ] || missing="${missing:+$missing, }$name"
-    fi
-done
-
 if [ "$DRY_RUN" = "true" ]; then
     if [ -z "$missing" ]; then
         echo "Dry run: the Mattermost bot secrets are set. This is what would be posted:"
@@ -157,16 +175,23 @@ if [ "$DRY_RUN" = "true" ]; then
     exit 0
 fi
 
-[ -z "$missing" ] || fail "The Mattermost bot secrets $missing are not set"
-
-# The token reaches curl in a file the shell's own printf writes, readable by
-# this user only: never as an argument, which the process list shows.
-printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$MATTERMOST_BOT_TOKEN" > "$work/headers"
+# curl reads the server's address and the token, and jq the channel, from
+# files the shell's own printf writes, readable by this user only.
+quoted() {
+    local value=${1//\\/\\\\}
+    printf '"%s"' "${value//\"/\\\"}"
+}
+{
+    printf 'url = %s\n' "$(quoted "${MATTERMOST_BASE_URL%/}/posts")"
+    printf 'header = %s\n' "$(quoted "Authorization: Bearer $MATTERMOST_BOT_TOKEN")"
+    printf 'header = "Content-Type: application/json"\n'
+} > "$work/curl.conf"
+printf '%s' "$MATTERMOST_BOT_CHANNEL_ID" > "$work/channel"
 
 # Mattermost answers 201 to a post. curl's own messages stay silent: they
 # could name the server.
-if jq -c --arg channel "$MATTERMOST_BOT_CHANNEL_ID" '{channel_id: $channel} + .' "$work/payload.json" \
-    | curl -fs --max-time 30 -X POST -H @"$work/headers" --data-binary @- "${MATTERMOST_BASE_URL%/}/posts" > /dev/null 2>&1; then
+if jq -c --rawfile channel "$work/channel" '{channel_id: $channel} + .' "$work/payload.json" \
+    | curl -fs --max-time "${MATTERMOST_TIMEOUT:-30}" -X POST -K "$work/curl.conf" --data-binary @- > /dev/null 2>&1; then
     echo "Announced $PACKAGE $TAG in Langsys Logs"
 else
     echo "::warning::$PACKAGE $TAG could not be posted to Langsys Logs"
