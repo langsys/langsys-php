@@ -17,7 +17,7 @@ metadata:
 The entry skill isn't installed with any SDK. If `langsys` isn't among your skills, read it at https://docs.langsys.dev/skill/langsys/. If you can't reach that page, tell the user to run `npx langsys-skill install`, which installs it with the skill of every Langsys package in the project.
 <!-- langsys-skill-preamble:end -->
 
-This is `langsys-php`, step 2 for PHP. It describes `langsys/langsys-php` at the version in its frontmatter. Check the installed version first (`composer show langsys/langsys-php`). If it differs, say so before relying on anything here.
+This is `langsys-php`, step 2 for PHP. It ships inside `langsys/langsys-php` and describes the version it ships in, so the copy in `vendor/langsys/langsys-php/skill/` always matches the installed package. A copy kept anywhere else can fall behind: if yours is not the one in `vendor/`, compare the two before relying on anything here.
 
 `langsys/langsys-php` is the PHP SDK every Langsys PHP binding builds on: the API client, the catalog and its cache, phrase discovery and registration, the HTML reader that walks pages and fragments, interpolation and plurals, the request's locale, server messages, the key-based migration and sync. A binding's skill (`langsys-laravel`) reads this one first and adds only what its framework changes. Where a binding forwards a call, the behaviour is the one described here. The examples are plain PHP, written for 7.4 except the one that declares an enum, which needs 8.1.
 

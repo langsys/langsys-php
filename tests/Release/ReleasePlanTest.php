@@ -11,15 +11,13 @@ use PHPUnit\Framework\TestCase;
  *
  * .github/scripts/release-plan.sh works out the version and the release's
  * notes. It runs here in git histories built for each case, as a push to
- * main runs it, with the push event's "before". publish-release.sh tags the
+ * main runs it. publish-release.sh tags the
  * version and makes the GitHub release, against a stand-in gh. The workflow
  * is checked too, since a script test passes whatever wraps the script. No
  * Langsys API answers here (CONF-2's n/a (pure)).
  */
 final class ReleasePlanTest extends TestCase
 {
-    private const WORKFLOW = '.github/workflows/release.yml';
-
     /** @var string */
     private $dir;
 
@@ -141,6 +139,7 @@ final class ReleasePlanTest extends TestCase
             'major over minor over patch, earlier' => [["A\n\n[bump:patch]", "B\n\n[bump:major]", "C\n\n[bump:minor]"], 'Merge', '2.0.0'],
             '[bump:none] earlier only, [bump:minor] on another' => [["Hold\n\n[bump:none]", "Feature\n\n[bump:minor]"], 'Merge', '1.5.0'],
             '[bump:none] earlier only' => [["Hold\n\n[bump:none]"], 'Merge', '1.4.3'],
+            'the same [version:3.0.0] on two commits' => [["A\n\n[version:3.0.0]", "B\n\n[version:3.0.0]"], 'Merge', '3.0.0'],
             '[version:3.0.0] on HEAD above two others' => [["A\n\n[version:3.0.0]", "B\n\n[version:2.5.0]"], "Merge\n\n[version:3.0.0]", '3.0.0'],
         ];
     }
@@ -159,6 +158,8 @@ final class ReleasePlanTest extends TestCase
             $this->commit($message);
         }
         $this->commit($head);
+        // A file a marker read as a glob would match.
+        touch($this->repo . '/v');
         $plan = $this->plan();
 
         $this->assertSame(1, $plan['exit'], $plan['output']);
@@ -174,11 +175,36 @@ final class ReleasePlanTest extends TestCase
             'a leading zero first' => [[], "Merge\n\n[version:02.3.0]", '[version:02.3.0] is not a version marker'],
             'a misspelt bump' => [[], "Merge\n\n[bump:minro]", '[bump:minro] is not a version marker'],
             'a misspelt bump earlier' => [["Feature\n\n[bump:minro]"], 'Merge', '[bump:minro] is not a version marker'],
+            'a bump in capitals' => [[], "Merge\n\n[Bump:Minor]", '[Bump:Minor] is not a version marker'],
+            'a bump with a space inside its brackets' => [[], "Merge\n\n[ bump:minor]", '[ bump:minor] is not a version marker'],
+            'a hold spaced around its colon' => [[], "Merge\n\n[bump : none]", '[bump : none] is not a version marker'],
+            'a version in capitals earlier' => [["Feature\n\n[VERSION:2.0.0]"], 'Merge', '[VERSION:2.0.0] is not a version marker'],
             'the last version' => [[], "Merge\n\n[version:1.4.2]", '1.4.2 is not above v1.4.2, the last version'],
             'below the last version' => [[], "Merge\n\n[version:1.0.0]", '1.0.0 is not above v1.4.2, the last version'],
-            'two versions on HEAD' => [[], "Merge\n\n[version:3.0.0] [version:2.5.0]", 'The markers name more than one version'],
+            'two versions on HEAD' => [[], "Merge\n\n[version:3.0.0] [version:2.5.0]", 'The markers name more than one version: [version:2.5.0] [version:3.0.0]'],
             'two versions earlier' => [["A\n\n[version:3.0.0]", "B\n\n[version:2.5.0]"], 'Merge', 'The markers name more than one version'],
         ];
+    }
+
+    /**
+     * Versions compare number by number: 10.0.0 is above 9.9.9, and 9.0.0
+     * is not above 10.0.0.
+     */
+    public function testVersionsCompareAsNumbers(): void
+    {
+        $this->history('v10.0.0');
+        $this->commit("Merge\n\n[version:9.0.0]");
+        $plan = $this->plan();
+        $this->assertSame(1, $plan['exit'], $plan['output']);
+        $this->assertStringContainsString('::error::9.0.0 is not above v10.0.0, the last version', $plan['output']);
+
+        $this->history('v9.9.9');
+        $this->commit("Merge\n\n[version:10.0.0]");
+        $this->assertReleases('10.0.0', $this->plan());
+
+        $this->history('v2.9.5');
+        $this->commit("Merge\n\n[version:2.10.0]");
+        $this->assertReleases('2.10.0', $this->plan());
     }
 
     /**
@@ -198,7 +224,7 @@ final class ReleasePlanTest extends TestCase
 
     /**
      * With no version tag, only [version:X.Y.Z] releases, with the subjects
-     * of the newest 15 commits.
+     * of the newest 15 commits; [bump:none] holds.
      */
     public function testAFirstVersionIsNamed(): void
     {
@@ -208,16 +234,19 @@ final class ReleasePlanTest extends TestCase
         }
         $plan = $this->plan();
         $this->assertSame(1, $plan['exit'], $plan['output']);
-        $this->assertStringContainsString('::error::There is no version tag yet: a first version is named with [version:X.Y.Z]', $plan['output']);
+        $this->assertStringContainsString('::error::There is no version tag yet: name the first version with [version:X.Y.Z] on HEAD, or hold with [bump:none]', $plan['output']);
 
         $this->commit("Merge\n\n[bump:minor]");
         $this->assertSame(1, $this->plan()['exit']);
 
+        $this->commit("Merge\n\n[bump:none]");
+        $this->assertSame('false', $this->plan()['outputs']['release'] ?? null);
+
         $this->commit("Merge\n\n[version:0.1.0]");
         $plan = $this->plan();
         $this->assertReleases('0.1.0', $plan);
-        $subjects = ["- Merge", "- Merge"];
-        for ($i = 20; $i >= 8; $i--) {
+        $subjects = ["- Merge", "- Merge", "- Merge"];
+        for ($i = 20; $i >= 9; $i--) {
             $subjects[] = "- Change $i";
         }
         $this->assertSame(implode("\n", $subjects) . "\n", $plan['notes']);
@@ -267,47 +296,62 @@ final class ReleasePlanTest extends TestCase
     }
 
     // ------------------------------------------------------------------
-    // The push that adds the workflow.
+    // Until a version is released on a merge.
 
     /**
-     * The push whose main before it held no release workflow, a merge or a
-     * direct push of several commits, names its version or releases nothing.
+     * Until the last version tag is on a commit that releases on a merge,
+     * every push's HEAD names its version or holds with [bump:none]: the
+     * push that adds the workflow, a direct push of several commits, and a
+     * [bump:minor] merge after the adoption's own run failed alike. A
+     * repository whose tagged commit had another publish workflow is held
+     * the same way. Once a version is released on a merge, the next push is
+     * versioned by its markers.
      */
-    public function testThePushThatAddsTheWorkflowChoosesItsVersion(): void
+    public function testUntilAVersionIsReleasedOnAMergeEveryPushNamesItsVersion(): void
     {
-        // The push's first commit adds the workflow, so only "before" shows
-        // that main held none.
         $this->history('v1.0.0', false);
-        $before = $this->rev('HEAD');
-        $this->addWorkflow();
+        @mkdir($this->repo . '/.github/workflows', 0777, true);
+        file_put_contents($this->repo . '/.github/workflows/publish.yml', "on:\n  release:\n    types: [published]\n");
+        $this->git('add', '-A');
+        $this->commit('Publish on a release');
+        $this->git('tag', '-f', 'v1.0.0');
+        $this->addReleaseOnMerge();
         $this->commit('Release every merge');
         $this->commit('Break the API');
-        $this->commit('Fix');
+        $error = '::error::v1.0.0 was not released on a merge: until one is, HEAD names the version with [version:X.Y.Z] or holds with [bump:none]';
 
-        $plan = $this->plan(['before' => $before]);
+        $plan = $this->plan();
         $this->assertSame(1, $plan['exit'], $plan['output']);
-        $this->assertStringContainsString('::error::The push that adds the release workflow carries [bump:none] or the next release\'s [version:X.Y.Z] on its HEAD', $plan['output']);
-
-        // A push event that names no "before", or a new branch's, is held to
-        // the same.
-        $this->assertSame(1, $this->plan(['before' => ''])['exit']);
-        $this->assertSame(1, $this->plan(['before' => str_repeat('0', 40)])['exit']);
-
-        $this->commit("Merge\n\n[bump:minor]");
-        $this->assertSame(1, $this->plan(['before' => $before])['exit']);
-
-        $this->commit("Merge\n\n[version:2.0.0]");
-        $this->assertReleases('2.0.0', $this->plan(['before' => $before]));
+        $this->assertStringContainsString($error, $plan['output']);
+        $this->assertArrayNotHasKey('release', $plan['outputs']);
 
         $this->commit("Merge\n\n[bump:none]");
-        $plan = $this->plan(['before' => $before]);
+        $plan = $this->plan();
         $this->assertSame(0, $plan['exit'], $plan['output']);
         $this->assertSame('false', $plan['outputs']['release']);
 
-        // A later push, whose main before it holds the workflow, reads the
-        // markers since v1.0.0: [version:2.0.0] among them.
-        $this->commit('Fix again');
+        $this->commit("Merge\n\n[bump:minor]");
+        $this->assertStringContainsString($error, $this->plan()['output']);
+
+        // A [version:] on an earlier commit is not HEAD's.
+        $this->commit("Feature\n\n[version:2.0.0]");
+        $this->commit('Merge');
+        $this->assertStringContainsString($error, $this->plan()['output']);
+
+        // A pull request's dry run is held the same way.
+        $event = $this->dir . '/event.json';
+        file_put_contents($event, json_encode(['pull_request' => ['title' => 'Fix', 'body' => "Fix it.\n\n[bump:minor]"]]));
+        $dry = $this->plan(['DRY_RUN' => 'true', 'GITHUB_EVENT_NAME' => 'pull_request', 'GITHUB_EVENT_PATH' => $event]);
+        $this->assertSame(1, $dry['exit'], $dry['output']);
+        $this->assertStringContainsString($error, $dry['output']);
+
+        $this->commit("Merge\n\nChanges since [version:3.0.0] was planned.\n\n[version:2.0.0]");
         $this->assertReleases('2.0.0', $this->plan());
+
+        // Released on a merge: the next push is versioned by its markers.
+        $this->tag('v2.0.0');
+        $this->commit('Fix again');
+        $this->assertReleases('2.0.1', $this->plan());
     }
 
     // ------------------------------------------------------------------
@@ -467,6 +511,20 @@ final class ReleasePlanTest extends TestCase
     }
 
     /**
+     * A version that is not a plain X.Y.Z, or a tag that is not v and the
+     * version, fails before anything is made: the next run would not count
+     * from it.
+     */
+    public function testATagThatIsNotTheVersionsIsRefused(): void
+    {
+        foreach ([['1.0.1', '1.0.1'], ['1.0.1', 'v1.0.2'], ['v1.0.1', 'vv1.0.1'], ['1.0', 'v1.0']] as list($version, $tag)) {
+            $run = $this->publish('404', 'ok', $version, $tag);
+            $this->assertSame(1, $run['exit'], $run['output']);
+            $this->assertSame([], $run['gh'], "$version $tag");
+        }
+    }
+
+    /**
      * A release that cannot be read or made fails the run, which then posts
      * the failure notice.
      */
@@ -541,20 +599,20 @@ final class ReleasePlanTest extends TestCase
     }
 
     /**
-     * One release at a time: the release job alone carries the concurrency
-     * group, which queues runs and never cancels one.
+     * Pushes to main release one at a time, in order: the whole run, tests
+     * included, waits in one queue that never cancels a run, and any other
+     * run is a group of its own, out of the queue.
      */
-    public function testReleasesWaitInOneQueue(): void
+    public function testPushesReleaseOneAtATimeInOrder(): void
     {
         $workflow = $this->workflow('release.yml');
 
-        $this->assertArrayNotHasKey('concurrency', $workflow);
+        $this->assertSame(
+            ['group' => "\${{ github.event_name == 'push' && 'release' || github.run_id }}", 'queue' => 'max'],
+            $workflow['concurrency'] ?? null
+        );
         foreach ($workflow['jobs'] as $name => $job) {
-            if ($name === 'release') {
-                $this->assertSame(['group' => 'release', 'queue' => 'max'], $job['concurrency'] ?? null);
-            } else {
-                $this->assertArrayNotHasKey('concurrency', $job, $name);
-            }
+            $this->assertArrayNotHasKey('concurrency', $job, $name);
         }
     }
 
@@ -578,7 +636,12 @@ final class ReleasePlanTest extends TestCase
         $this->assertGreaterThan($plan, $publish);
         $this->assertSame('plan', $job['steps'][$plan]['id'] ?? null);
         $this->assertSame("steps.plan.outputs.release == 'true'", $job['steps'][$publish]['if'] ?? null);
-        $this->assertSame($job['steps'][$plan]['env']['NOTES_FILE'], $job['steps'][$publish]['env']['NOTES_FILE']);
+        $this->assertSame([
+            'GH_TOKEN' => '${{ github.token }}',
+            'VERSION' => '${{ steps.plan.outputs.version }}',
+            'TAG' => '${{ steps.plan.outputs.tag }}',
+            'NOTES_FILE' => $job['steps'][$plan]['env']['NOTES_FILE'],
+        ], $job['steps'][$publish]['env']);
         foreach (['release', 'dry-run'] as $name) {
             $checkout = $workflow['jobs'][$name]['steps'][0];
             $this->assertSame('actions/checkout@v4', $checkout['uses'] ?? null, $name);
@@ -626,10 +689,18 @@ final class ReleasePlanTest extends TestCase
      */
     public function testNoOtherWorkflowPublishes(): void
     {
-        foreach (glob($this->root() . '/.github/workflows/*.yml') as $file) {
+        $files = glob($this->root() . '/.github/workflows/*.yml');
+        $this->assertNotEmpty($files);
+        foreach ($files as $file) {
             $on = WorkflowYaml::read(file_get_contents($file))['on'];
-            $this->assertArrayNotHasKey('release', $on, basename($file));
-            $this->assertArrayNotHasKey('tags', is_array($on['push'] ?? null) ? $on['push'] : [], basename($file));
+            // `on: push` and `on: [push, release]` name events without filters.
+            $events = is_array($on) ? (array_keys($on) === range(0, count($on) - 1) ? array_fill_keys($on, null) : $on) : [$on => null];
+            $this->assertArrayNotHasKey('release', $events, basename($file));
+            if (array_key_exists('push', $events)) {
+                $push = $events['push'] ?? [];
+                $this->assertArrayNotHasKey('tags', $push, basename($file));
+                $this->assertArrayHasKey('branches', $push, basename($file) . ': a push with no branch filter runs on every tag pushed');
+            }
         }
     }
 
@@ -653,17 +724,17 @@ final class ReleasePlanTest extends TestCase
     }
 
     /**
-     * A fresh repository on main: a first commit holding the release
-     * workflow (unless $workflow is false), tagged $tag when one is given.
+     * A fresh repository on main: a first commit holding release on merge
+     * (unless $releasesOnMerge is false), tagged $tag when one is given.
      */
-    private function history(?string $tag = 'v1.0.0', bool $workflow = true): void
+    private function history(?string $tag = 'v1.0.0', bool $releasesOnMerge = true): void
     {
         exec('rm -rf ' . escapeshellarg($this->repo));
         mkdir($this->repo);
         $this->git('init', '-q', '-b', 'main');
         file_put_contents($this->repo . '/README.md', "A package\n");
-        if ($workflow) {
-            $this->addWorkflow();
+        if ($releasesOnMerge) {
+            $this->addReleaseOnMerge();
         }
         $this->git('add', '-A');
         $this->commit('Start');
@@ -672,10 +743,13 @@ final class ReleasePlanTest extends TestCase
         }
     }
 
-    private function addWorkflow(): void
+    /** Release on merge: its workflow and the script that reads the markers. */
+    private function addReleaseOnMerge(): void
     {
         @mkdir($this->repo . '/.github/workflows', 0777, true);
-        file_put_contents($this->repo . '/' . self::WORKFLOW, "name: Release\n");
+        @mkdir($this->repo . '/.github/scripts', 0777, true);
+        file_put_contents($this->repo . '/.github/workflows/release.yml', "name: Release\n");
+        file_put_contents($this->repo . '/.github/scripts/release-plan.sh', "# Reads the markers.\n");
         $this->git('add', '-A');
     }
 
@@ -720,17 +794,14 @@ final class ReleasePlanTest extends TestCase
     }
 
     /**
-     * Run the plan as a push to main does: GITHUB_EVENT_NAME push, with the
-     * event's "before" (HEAD's first parent unless given).
+     * Run the plan as a push to main does.
      *
      * @return array{exit: int, output: string, outputs: array, notes: string}
      */
     private function plan(array $env = [], ?string $script = null): array
     {
         $event = $this->dir . '/push.json';
-        $before = $env['before'] ?? trim($this->git('rev-parse', '-q', '--verify', 'HEAD^1'));
-        unset($env['before']);
-        file_put_contents($event, json_encode(['before' => $before]));
+        file_put_contents($event, json_encode(['ref' => 'refs/heads/main']));
         @unlink($this->dir . '/output');
         @unlink($this->dir . '/notes.md');
 
@@ -785,7 +856,7 @@ final class ReleasePlanTest extends TestCase
      *
      * @return array{exit: int, output: string, gh: string[]}
      */
-    private function publish(string $read, string $create = 'ok'): array
+    private function publish(string $read, string $create = 'ok', string $version = '1.0.1', string $tag = 'v1.0.1'): array
     {
         mkdir($this->dir . '/bin');
         file_put_contents($this->dir . '/bin/gh', implode("\n", [
@@ -815,8 +886,8 @@ final class ReleasePlanTest extends TestCase
                 'GH_LOG' => $this->dir . '/gh.log',
                 'READ' => $read,
                 'CREATE' => $create,
-                'VERSION' => '1.0.1',
-                'TAG' => 'v1.0.1',
+                'VERSION' => $version,
+                'TAG' => $tag,
                 'NOTES_FILE' => $this->dir . '/notes.md',
                 'GITHUB_REPOSITORY' => 'langsys/langsys-php',
                 'GITHUB_SHA' => '0123abc',

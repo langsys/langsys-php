@@ -6,14 +6,16 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * .github/scripts/announce-release.sh announces a version in the Langsys Logs
- * channel in Mattermost, as the langsys bot (spec rule REL-1), and in a dry
- * run prints the message instead of posting it. CI and the workflow
- * announce-release.yml run it as a dry run.
+ * channel in Mattermost, as the langsys bot (spec rule REL-1), or, with
+ * NOTICE=failure, reports a failed release run there; in a dry run it prints
+ * the message instead of posting it. The release run (release.yml) runs it
+ * for real; CI and announce-release.yml run it as a dry run.
  *
  * The script runs here as it does on GitHub, against stand-ins: a `gh` that
- * serves the tag's release, PHP's own web server playing both Packagist and
- * a Mattermost that answers 201 only to the exact post, and wrappers around
- * jq and curl that record what each call was given. On CI these tests run on
+ * serves the tag's release and the run's jobs, PHP's own web server playing
+ * both Packagist and a Mattermost that answers 201 only to the exact post,
+ * and wrappers around jq, curl and git that record what each call was
+ * given. On CI these tests run on
  * Linux, whose 128 KiB limit on one argument the script must respect; so
  * there they may not skip.
  *
@@ -445,6 +447,11 @@ PHP
                 "Ping @{$zw}channel, @{$zw}Here and @{$zw}ALL: also @{$zw}allison and me@{$zw}here.com.",
             ],
             'other @ words stay as written' => ['Needs @babel/core and @alice.', 'Needs @babel/core and @alice.'],
+            'a mention written with character references notifies no one' => [
+                'Ping &#64;channel, &#x040;here, &commat;all and @&#99;hannel; &#00064;ALL, &#X40;&#x48;ere, @&#67;hannel, @a&#x4c;&#108;ison and &#0000000064;here.',
+                "Ping &#64;{$zw}channel, &#x040;{$zw}here, &commat;{$zw}all and @{$zw}&#99;hannel; &#00064;{$zw}ALL, &#X40;{$zw}&#x48;ere, @{$zw}&#67;hannel, @{$zw}a&#x4c;&#108;ison and &#0000000064;{$zw}here.",
+            ],
+            'other @ words, and a reference with no semicolon, stay as written' => ['Needs &#64;babel/core, &#x40;alice and &#64channel.', 'Needs &#64;babel/core, &#x40;alice and &#64channel.'],
             'a mention the cut ends on still notifies no one' => [str_repeat('a', 2996) . '@allison more', str_repeat('a', 2996) . "@{$zw}all…"],
             'a line that reads as a workflow command is text' => ['::error::not a command', '::error::not a command'],
         ];
@@ -896,6 +903,8 @@ PHP
 
         $this->assertSame(['ci', 'release'], $job['needs']);
         $this->assertSame("failure() && github.event_name == 'push'", $job['if'] ?? null);
+        // HEAD's markers are read from the checkout.
+        $this->assertSame('actions/checkout@v4', $job['steps'][0]['uses'] ?? null);
         $this->assertSame(['contents' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $step);
         $this->assertSame('true', $step['continue-on-error'] ?? null);

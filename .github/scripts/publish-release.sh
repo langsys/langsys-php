@@ -19,6 +19,11 @@ fail() {
 for name in VERSION TAG NOTES_FILE GITHUB_REPOSITORY GITHUB_SHA; do
     [ -n "${!name:-}" ] || fail "$name is not set"
 done
+# A version is a plain X.Y.Z and its tag is vX.Y.Z: the next run counts from
+# the tags that look so, and Packagist lists the tag.
+printf '%s\n' "$VERSION" | grep -qxE '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+    || fail "The version given is not a plain X.Y.Z"
+[ "$TAG" = "v$VERSION" ] || fail "The tag given is not v$VERSION"
 [ -f "$NOTES_FILE" ] || fail "The release's notes are missing"
 work=$(mktemp -d "${TMPDIR:-/tmp}/langsys-publish.XXXXXX") || fail "No working folder could be made"
 trap 'rm -rf "$work"' EXIT

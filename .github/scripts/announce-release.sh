@@ -28,9 +28,10 @@
 #                    between reads (20), and for one read (20)
 #   PACKAGIST_REPO   Packagist's metadata host (https://repo.packagist.org)
 #
-# A real run comes after the version is out, so nothing in it fails: every
-# problem is a warning, and a version Packagist does not list in time is not
-# announced, since customers cannot install it yet. A dry run is CI's check
+# A real run comes after the version is out, or, for the failure notice,
+# after the release run failed, so nothing in it fails: every problem is a
+# warning, and a version Packagist does not list in time is not announced,
+# since customers cannot install it yet. A dry run is CI's check
 # that this step works, so there a problem that would cost the announcement
 # fails the run; a secret that is not set, or a version Packagist does not
 # list, is only reported.
@@ -121,7 +122,8 @@ deliver() {
 }
 
 # A failed release run reports its failure whatever HEAD's markers say, except
-# on a merge carrying [bump:none], which releases nothing.
+# on a merge carrying [bump:none] without a [version:X.Y.Z], which releases
+# nothing.
 if [ "${NOTICE:-}" = "failure" ]; then
     [ -n "${GITHUB_RUN_ID:-}" ] || fail "GITHUB_RUN_ID is not set"
     git log -1 --format=%B HEAD 2> /dev/null | tr -d '\r' \
@@ -200,14 +202,22 @@ jq --arg tag "$TAG" '{release: (. + {tag_name: $tag})}' "$work/found.json" > "$w
 #   close it;
 # - are cut at 3,000 code points, ending in an ellipsis;
 # - have a zero-width space after every @ followed by all, channel or here,
-#   in any letter case, so the post notifies no one however Mattermost splits
-#   the word.
+#   in any letter case and written with character references or not, so the
+#   post notifies no one however Mattermost splits the word.
 jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" '
     def without_trailing_space:
         explode as $c
         | (first(range($c | length - 1; -1; -1) | select($c[.] | IN(9, 10, 11, 12, 13, 32) | not)) // -1) as $last
         | $c[0:$last + 1] | implode;
-    def quiet_mentions: gsub("@(?<w>all|channel|here)"; "@\u200b\(.w)"; "i");
+    # Mattermost decodes character references before it looks for mentions,
+    # so the @ and each letter of the word count written as themselves or as
+    # a decimal or hexadecimal reference with any leading zeros, and the @ as
+    # &commat; too. The zero-width space goes after the @ as written.
+    def hex: [recurse(if . >= 16 then . / 16 | floor else empty end) | . % 16] | reverse | map("0123456789abcdef"[.:. + 1]) | add;
+    def references: (explode | .[0]) as $n | "&#0*\($n);|&#x0*\($n | hex);";
+    def letter: "(?:\(.)|\(references)|\(ascii_upcase | references))";
+    def word: explode | map([.] | implode | letter) | add;
+    def quiet_mentions: gsub("(?<at>@|\("@" | references)|&commat;)(?<w>\(["all", "channel", "here"] | map(word) | join("|")))"; "\(.at)\u200b\(.w)"; "i");
     .release.tag_name as $tag
     | (.release.body // "" | split("\r") | join("") | without_trailing_space) as $notes
     | (if ($notes | length) > 3000 then $notes[0:3000] + "…" else $notes end | quiet_mentions) as $notes

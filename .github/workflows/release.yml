@@ -15,6 +15,10 @@ name: Release
 #                     otherwise they list the commit subjects since the last
 #                     version ([skip changelog] leaves a commit out)
 #   [skip notification]  no announcement, unless [notify] is there too
+# A [version:…] or [bump:…] written any other way, in another letter case or
+# with spaces inside its brackets included, fails the run before anything is
+# published. Until a version is released on a merge, every push to main
+# names its version with [version:X.Y.Z] or holds with [bump:none].
 #
 # On a pull request it prints the version and summary the merge would
 # release. A manual run does the same for the branch it runs on, and never
@@ -31,6 +35,13 @@ on:
 permissions:
   contents: read
 
+# Pushes to main release one at a time, in the order they reached main: the
+# whole run waits its turn, tests included, so each counts from the tag the
+# run before it pushed, and none is cancelled. Any other run is its own group.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || github.run_id }}
+  queue: max
+
 jobs:
   # The repository's CI, run once on the merge.
   ci:
@@ -46,11 +57,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    # One release at a time, in the order the merges' runs started waiting,
-    # each counting from the tag the run before it pushed. Never cancelled.
-    concurrency:
-      group: release
-      queue: max
     outputs:
       version: ${{ steps.plan.outputs.version }}
 

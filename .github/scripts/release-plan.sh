@@ -9,9 +9,11 @@
 #   DRY_RUN      "true" only prints the plan. On a pull request, HEAD is the
 #                merge GitHub would make, and its message is the pull
 #                request's title and description, read from the event file,
-#                as the merge commit will carry them.
+#                as the merge commit carries them: the repository titles and
+#                writes a merge commit as its pull request (PR_TITLE and
+#                PR_BODY).
 #   GITHUB_EVENT_NAME, GITHUB_EVENT_PATH  the event, whose file gives a pull
-#                request's description and a push's "before" (set by GitHub)
+#                request's description (set by GitHub)
 #   GITHUB_OUTPUT  receives the outputs (set by GitHub)
 #
 # Outputs: release ("true" when the run releases), version (X.Y.Z), tag
@@ -21,7 +23,8 @@
 # so a wrong marker shows on the pull request before the merge.
 set -u -o pipefail
 DRY_RUN=${DRY_RUN:-false}
-WORKFLOW=.github/workflows/release.yml
+# A file only release on merge has: this script.
+RELEASES_ON_MERGE=.github/scripts/release-plan.sh
 
 fail() {
     echo "::error::$1"
@@ -105,8 +108,8 @@ else
     fi
 
     # HEAD's markers decide. Only when they name no version do the markers of
-    # every commit since the last version tag, without [bump:none], which
-    # only HEAD can use to withhold a release.
+    # every commit since the last version tag count, without [bump:none],
+    # which only HEAD can use to withhold a release.
     if grep -qE '^\[(version|bump):' "$work/head.markers"; then
         cp "$work/head.markers" "$work/read"
     else
@@ -115,8 +118,10 @@ else
             printf '%s\n' "$message" | directive_lines | markers
         done < "$work/messages" | grep -vxF '[bump:none]' > "$work/read"
     fi
+    # A version marker in any letter case, or with spaces inside its
+    # brackets, is one: written other than exactly, it fails the run.
     while IFS= read -r marker; do
-        case "$marker" in
+        case "$(printf '%s' "$marker" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
             '[version:'* | '[bump:'*)
                 printf '%s\n' "$marker" | grep -qE '^\[(version:(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|bump:(major|minor|patch|none))\]$' \
                     || fail "$marker is not a version marker: use [version:X.Y.Z] or [bump:major], [bump:minor], [bump:patch] or [bump:none]"
@@ -125,24 +130,20 @@ else
     done < "$work/read"
 
     named=$(grep -E '^\[version:' "$work/read" | sort -u)
-    [ "$(printf '%s' "$named" | grep -c '')" -le 1 ] || fail "The markers name more than one version: $(echo $named)"
+    [ "$(printf '%s' "$named" | grep -c '')" -le 1 ] || fail "The markers name more than one version: $(printf '%s' "$named" | tr '\n' ' ')"
     has() { grep -qxF "$1" "$work/read"; }
 
-    # The push that adds this workflow chooses, merge or direct push alike:
-    # main may hold changes past the last tag that a computed version would
-    # misjudge. It is the push whose main before it held no release workflow:
-    # the push event's "before", which a re-run keeps; on a pull request or a
-    # manual run, HEAD's first parent, which on a pull request is main.
-    before=""
-    if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
-        before=$(jq -r '.before // empty' "${GITHUB_EVENT_PATH:-}" 2> /dev/null) || fail "The push event could not be read"
-    else
-        before=$(git rev-parse -q --verify 'HEAD^1') || before=""
-    fi
-    # An empty name would read the index ("git cat-file -e :<path>").
-    if { [ -z "$before" ] || ! git cat-file -e "$before:$WORKFLOW" 2> /dev/null; } \
-        && ! grep -qE '^\[(version:[0-9.]+|bump:none)\]$' "$work/head.markers"; then
-        fail "The push that adds the release workflow carries [bump:none] or the next release's [version:X.Y.Z] on its HEAD"
+    # Until a version is released on a merge, every push chooses: main may
+    # hold changes past the last tag that a computed version would misjudge,
+    # and a repository with no tag has nothing to count from. Its HEAD names
+    # the version or holds with [bump:none]. A version tag on a commit that
+    # holds this script was released on a merge.
+    if ! grep -qE '^\[(version:[0-9.]+|bump:none)\]$' "$work/head.markers"; then
+        if [ -z "$last" ]; then
+            fail "There is no version tag yet: name the first version with [version:X.Y.Z] on HEAD, or hold with [bump:none]"
+        fi
+        git cat-file -e "v$last^{commit}:$RELEASES_ON_MERGE" 2> /dev/null \
+            || fail "v$last was not released on a merge: until one is, HEAD names the version with [version:X.Y.Z] or holds with [bump:none]"
     fi
 
     if [ -n "$named" ]; then
@@ -151,8 +152,6 @@ else
         reason="[version:$version]"
     elif has '[bump:none]'; then
         nothing "[bump:none] on HEAD: this merge releases nothing"
-    elif [ -z "$last" ]; then
-        fail "There is no version tag yet: a first version is named with [version:X.Y.Z]"
     else
         IFS=. read -r major minor patch <<< "$last"
         if has '[bump:major]'; then

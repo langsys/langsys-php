@@ -140,6 +140,10 @@ class SkillGateTest extends TestCase
                 function (&$d, &$f) { $d['SKILL.md'] = preg_replace('/^  package: .*$/m', '  package: langsys/php-sdk', $d['SKILL.md']); },
                 'SKILL.md: frontmatter package is not langsys/langsys-php',
             ],
+            'prose that sends the reader to a frontmatter version' => [
+                function (&$d, &$f) { $d['SKILL.md'] .= "\nIt describes the package at the version in its frontmatter.\n"; },
+                'SKILL.md: it refers to a version in its frontmatter, which names none',
+            ],
             'a version in the frontmatter' => [
                 function (&$d, &$f) { $d['SKILL.md'] = preg_replace('/^(  package: .*)$/m', "\$1\n  version: 9.9.9", $d['SKILL.md']); },
                 'SKILL.md: the frontmatter names version 9.9.9, which lives in the release\'s tag alone',
@@ -522,6 +526,9 @@ class SkillGateTest extends TestCase
         }
         if (preg_match('/^\s*version:\s*(.*)$/m', $front, $m)) {
             $found[] = "SKILL.md: the frontmatter names version {$m[1]}, which lives in the release's tag alone";
+        }
+        if (preg_match('/version (?:in|of) (?:its|the) frontmatter/i', $skill)) {
+            $found[] = 'SKILL.md: it refers to a version in its frontmatter, which names none';
         }
 
         // The preamble, word for word, first after the title.
