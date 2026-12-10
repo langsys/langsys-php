@@ -61,24 +61,33 @@ class ReleaseAnnouncementTest extends TestCase
         self::$dir = sys_get_temp_dir() . '/langsys-announce-' . getmypid() . '-' . mt_rand();
         mkdir(self::$dir . '/bin', 0777, true);
 
-        // gh, serving $FAKE_RELEASE's file, a 404 for "404", or failing, and
-        // a run's jobs from $FAKE_JOBS through its --jq filter, recording
-        // whether a secret reached its environment. Every tool the stand-ins
-        // run themselves is named by its full path.
+        // gh, answering only the calls the script has to make, recording each
+        // and whether a secret reached its environment, and refusing any
+        // other: a run's jobs, from $FAKE_JOBS through its --jq filter; the
+        // latest release; and a tag's release, which is $FAKE_RELEASE's file
+        // when the tag is its tag_name, a 404 for "404", or a failure. Every
+        // tool the stand-ins run themselves is named by its full path.
         $jq = trim((string) shell_exec('command -v jq'));
         file_put_contents(self::$dir . '/bin/gh', implode("\n", [
             '#!/bin/sh',
             'echo "$*" >> "$GH_LOG"',
             self::secretInEnvironment('gh'),
-            'case "$*" in *"/actions/runs/"*)',
-            '    [ -n "$FAKE_JOBS" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
-            '    filter=; previous=; for a in "$@"; do [ "$previous" = --jq ] && filter=$a; previous=$a; done',
-            '    exec ' . escapeshellarg($jq) . ' -r "$filter" "$FAKE_JOBS" ;;',
+            'refuse() { echo "gh: refused: $*" >&2; exit 1; }',
+            'case "$*" in',
+            '    "api repos/langsys/langsys-php/actions/runs/"[0-9]*"/attempts/"[0-9]*"/jobs --paginate --jq "*)',
+            '        [ -n "$FAKE_JOBS" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
+            '        filter=; previous=; for a in "$@"; do [ "$previous" = --jq ] && filter=$a; previous=$a; done',
+            '        exec ' . escapeshellarg($jq) . ' -r "$filter" "$FAKE_JOBS" ;;',
+            '    "api repos/langsys/langsys-php/releases/latest") tag= ;;',
+            '    "api repos/langsys/langsys-php/releases/tags/v"*) tag=${2#repos/langsys/langsys-php/releases/tags/}; [ "$#" -eq 2 ] || refuse "$@" ;;',
+            '    *) refuse "$@" ;;',
             'esac',
             'case "$FAKE_RELEASE" in',
-            '    404) echo \'{"message": "Not Found"}\'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;',
+            '    404) [ -z "$tag" ] || [ -z "$TAG" ] || [ "$tag" = "$TAG" ] || refuse "$@"',
+            '         echo \'{"message": "Not Found"}\'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;',
             '    ""|fail) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;',
             'esac',
+            '[ -z "$tag" ] || [ "$(' . escapeshellarg($jq) . ' -r .tag_name "$FAKE_RELEASE")" = "$tag" ] || refuse "$@"',
             'cat "$FAKE_RELEASE"',
             '',
         ]));
@@ -580,6 +589,23 @@ PHP
             'no package is given' => [$release, ['PACKAGE' => null], 'PACKAGE is not set, so the version was not announced', 0],
             'no repository is given' => [$release, ['GITHUB_REPOSITORY' => null], 'GITHUB_REPOSITORY is not set, so the version was not announced', 0],
         ];
+    }
+
+    /**
+     * A release waits up to ten minutes for Packagist, each read ending at 20
+     * seconds and never retried. The tests shorten both, since a run that
+     * waited out the real window would take ten minutes, so the defaults are
+     * read from the script.
+     */
+    public function testPackagistIsAwaitedForTenMinutesInTwentySecondReads(): void
+    {
+        $script = $this->script();
+
+        $this->assertSame(1, preg_match_all('/\$\{PACKAGIST_WAIT:-(\d+)\}/', $script, $wait));
+        $this->assertSame('600', $wait[1][0]);
+        $this->assertSame(1, preg_match_all('/curl [^\n]*\$\{PACKAGIST_REPO:-/', $script));
+        $this->assertSame(1, preg_match('/curl -fsS --max-time "\$\{PACKAGIST_TIMEOUT:-(\d+)\}" --retry 0 "\$\{PACKAGIST_REPO:-/', $script, $read));
+        $this->assertSame('20', $read[1]);
     }
 
     /**

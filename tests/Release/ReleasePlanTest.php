@@ -407,19 +407,24 @@ final class ReleasePlanTest extends TestCase
 
     /**
      * [skip notification] on HEAD silences the announcement, unless [notify]
-     * is there too; markers on earlier commits never silence one.
+     * is there too; markers on earlier commits never silence one. Re-running
+     * the run of a released HEAD announces its version again, unless HEAD's
+     * markers silence it.
      *
      * @dataProvider notificationProvider
      */
-    public function testSkipNotificationOnHeadSilencesTheAnnouncement(array $earlier, string $head, string $notify): void
+    public function testSkipNotificationOnHeadSilencesTheAnnouncement(array $earlier, string $head, string $notify, bool $released = false): void
     {
         $this->history('v1.4.2');
         foreach ($earlier as $message) {
             $this->commit($message);
         }
         $this->commit($head);
+        if ($released) {
+            $this->tag('v1.4.3');
+        }
 
-        $this->assertSame($notify, $this->plan()['outputs']['notify'] ?? null);
+        $this->assertReleases('1.4.3', $this->plan(), $notify);
     }
 
     public function notificationProvider(): array
@@ -430,6 +435,8 @@ final class ReleasePlanTest extends TestCase
             'with [notify] beside it' => [[], "Merge\n\n[skip notification] [notify]", 'true'],
             'with [notify] on another line' => [[], "Merge\n\n[skip notification]\n[notify]", 'true'],
             '[skip notification] earlier only' => [["Fix\n\n[skip notification]"], 'Merge', 'true'],
+            'a re-run of a released HEAD' => [[], 'Merge', 'true', true],
+            'a re-run of a released HEAD with [skip notification]' => [[], "Merge\n\n[skip notification]", 'false', true],
         ];
     }
 
@@ -548,14 +555,23 @@ final class ReleasePlanTest extends TestCase
      * ships the tag's files as they are, so composer.json names none, and
      * CONFORMANCE.md names the spec it grades against, not a version. The
      * skill's frontmatter is held to the same by tests/Skill/SkillGateTest.
+     * The GitHub releases are the changelog: CHANGELOG.md keeps the versions
+     * up to 2.3.1 and points to the releases page for every later one.
      */
     public function testThePackagesFilesNameNoVersion(): void
     {
         $composer = json_decode(file_get_contents($this->root() . '/composer.json'), true);
         $conformance = file_get_contents($this->root() . '/CONFORMANCE.md');
+        $changelog = file_get_contents($this->root() . '/CHANGELOG.md');
 
         $this->assertArrayNotHasKey('version', $composer);
         $this->assertMatchesRegularExpression('/^This file grades \*\*langsys\/langsys-php\*\* against SDK\s+specification \*\*\d+\.\d+\.\d+\*\*:/m', $conformance);
+
+        preg_match_all('/^## \[(\d+\.\d+\.\d+)\]/m', $changelog, $versions);
+        $this->assertSame('2.3.1', $versions[1][0] ?? null, 'CHANGELOG.md names a version after 2.3.1');
+        usort($versions[1], 'version_compare');
+        $this->assertSame('2.3.1', end($versions[1]), 'CHANGELOG.md names a version after 2.3.1');
+        $this->assertStringContainsString('[the releases page](https://github.com/langsys/langsys-php/releases)', $changelog);
     }
 
     // ------------------------------------------------------------------
@@ -840,11 +856,12 @@ final class ReleasePlanTest extends TestCase
         ];
     }
 
-    private function assertReleases(string $version, array $plan): void
+    /** The plan releases $version and, unless HEAD's markers silence it, announces it. */
+    private function assertReleases(string $version, array $plan, string $notify = 'true'): void
     {
         $this->assertSame(0, $plan['exit'], $plan['output']);
         $this->assertSame(
-            ['release' => 'true', 'version' => $version, 'tag' => 'v' . $version, 'notify' => $plan['outputs']['notify'] ?? null],
+            ['release' => 'true', 'version' => $version, 'tag' => 'v' . $version, 'notify' => $notify],
             $plan['outputs'],
             $plan['output']
         );
