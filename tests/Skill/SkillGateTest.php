@@ -10,8 +10,9 @@ use PHPUnit\Framework\TestCase;
  * skill/ ships in the Composer package, and an agent acts on what it says
  * without reading src/. So every method, class, option, environment variable,
  * command and link it names must exist, the options and variables it lists
- * must be all of them, its frontmatter must name this package at the version
- * the CHANGELOG is about to release, and it must open with the shared Langsys
+ * must be all of them, its frontmatter must name this package and no version,
+ * which lives in the release's tag alone (spec rule REL-2), and it must open
+ * with the shared Langsys
  * skill preamble word for word (skill/preamble.md, this package's copy of the
  * template every Langsys SDK's skill opens with).
  *
@@ -139,9 +140,13 @@ class SkillGateTest extends TestCase
                 function (&$d, &$f) { $d['SKILL.md'] = preg_replace('/^  package: .*$/m', '  package: langsys/php-sdk', $d['SKILL.md']); },
                 'SKILL.md: frontmatter package is not langsys/langsys-php',
             ],
-            'a version the CHANGELOG is not about' => [
-                function (&$d, &$f) { $d['SKILL.md'] = preg_replace('/^  version: .*$/m', '  version: 9.9.9', $d['SKILL.md']); },
-                'SKILL.md: frontmatter version is 9.9.9, the CHANGELOG\'s newest is ',
+            'prose that sends the reader to a frontmatter version' => [
+                function (&$d, &$f) { $d['SKILL.md'] .= "\nIt describes the package at the version in its frontmatter.\n"; },
+                'SKILL.md: it refers to a version in its frontmatter, which names none',
+            ],
+            'a version in the frontmatter' => [
+                function (&$d, &$f) { $d['SKILL.md'] = preg_replace('/^(  package: .*)$/m', "\$1\n  version: 9.9.9", $d['SKILL.md']); },
+                'SKILL.md: the frontmatter names version 9.9.9, which lives in the release\'s tag alone',
             ],
             'a preamble that drifted from the template' => [
                 function (&$d, &$f) { $d['SKILL.md'] = str_replace('never skip a step', 'skip what you like', $d['SKILL.md']); },
@@ -241,8 +246,6 @@ class SkillGateTest extends TestCase
         $root = dirname(__DIR__, 2);
         $composer = json_decode(file_get_contents("$root/composer.json"), true);
 
-        preg_match('/^## \[(\d+\.\d+\.\d+)\]/m', file_get_contents("$root/CHANGELOG.md"), $version);
-
         $classes = [];
         $methods = [];
         $properties = [];
@@ -297,7 +300,6 @@ class SkillGateTest extends TestCase
 
         return [
             'package' => $composer['name'],
-            'version' => $version[1] ?? null,
             'classes' => $classes,
             'methods' => $methods,
             'properties' => $properties,
@@ -512,7 +514,8 @@ class SkillGateTest extends TestCase
             $found[] = "init-config.md: the environment variables table leaves out $name";
         }
 
-        // The frontmatter, as composer.json and the CHANGELOG hold them.
+        // The frontmatter: the skill's name, composer.json's package, and no
+        // version, which the package's files never name.
         $skill = $docs['SKILL.md'] ?? '';
         $front = preg_match('/^---\n(.*?)\n---\n/s', $skill, $m) ? $m[1] : '';
         if (!preg_match('/^name: langsys-php$/m', $front)) {
@@ -521,9 +524,11 @@ class SkillGateTest extends TestCase
         if (!preg_match('/^  package: ' . preg_quote($facts['package'], '/') . '$/m', $front)) {
             $found[] = "SKILL.md: frontmatter package is not {$facts['package']}";
         }
-        $version = preg_match('/^  version: (\S+)$/m', $front, $m) ? $m[1] : null;
-        if ($version !== $facts['version']) {
-            $found[] = "SKILL.md: frontmatter version is $version, the CHANGELOG's newest is {$facts['version']}";
+        if (preg_match('/^\s*version:\s*(.*)$/m', $front, $m)) {
+            $found[] = "SKILL.md: the frontmatter names version {$m[1]}, which lives in the release's tag alone";
+        }
+        if (preg_match('/version (?:in|of) (?:its|the) frontmatter/i', $skill)) {
+            $found[] = 'SKILL.md: it refers to a version in its frontmatter, which names none';
         }
 
         // The preamble, word for word, first after the title.

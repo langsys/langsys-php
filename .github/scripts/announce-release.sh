@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Announce a version of this package in the Langsys Logs channel in
-# Mattermost, as the langsys bot, once Packagist lists it (spec rule REL-1).
+# Mattermost, as the langsys bot, once Packagist lists it (spec rule REL-1):
+# the last step of the run that releases it (REL-2). With NOTICE=failure it
+# posts instead that the release run failed.
 #
 # Environment:
 #   TAG              the version's tag, as v2.3.1; a dry run without one
@@ -9,6 +11,9 @@
 #   GITHUB_REPOSITORY, GH_TOKEN  to read the tag's release with gh
 #   DRY_RUN          "true" prints the payload instead of posting it
 #                    ("false")
+#   NOTICE           "failure" for the failure notice, which also reads
+#                    VERSION (once the run has one), GITHUB_RUN_ID and
+#                    GITHUB_RUN_ATTEMPT, and HEAD's markers from git
 #   MATTERMOST_BASE_URL, MATTERMOST_BOT_TOKEN, MATTERMOST_BOT_CHANNEL_ID
 #                    for a real run: the server's API root (ending in
 #                    /api/v4), the bot's token and the channel; never printed
@@ -23,9 +28,10 @@
 #                    between reads (20), and for one read (20)
 #   PACKAGIST_REPO   Packagist's metadata host (https://repo.packagist.org)
 #
-# A real run comes after the version is out, so nothing in it fails: every
-# problem is a warning, and a version Packagist does not list in time is not
-# announced, since customers cannot install it yet. A dry run is CI's check
+# A real run comes after the version is out, or, for the failure notice,
+# after the release run failed, so nothing in it fails: every problem is a
+# warning, and a version Packagist does not list in time is not announced,
+# since customers cannot install it yet. A dry run is CI's check
 # that this step works, so there a problem that would cost the announcement
 # fails the run; a secret that is not set, or a version Packagist does not
 # list, is only reported.
@@ -38,12 +44,18 @@ DRY_RUN=${DRY_RUN:-false}
 # list shows.
 export -n MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID
 
+if [ "${NOTICE:-}" = "failure" ]; then
+    lost="the failed release was not reported"
+else
+    lost="the version was not announced"
+fi
+
 fail() {
     if [ "$DRY_RUN" = "true" ]; then
         echo "::error::$1"
         exit 1
     fi
-    echo "::warning::$1, so the version was not announced in Langsys Logs"
+    echo "::warning::$1, so $lost in Langsys Logs"
     exit 0
 }
 
@@ -66,6 +78,71 @@ done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/langsys-announce.XXXXXX") || fail "No working folder could be made"
 trap 'rm -rf "$work"' EXIT
+
+# Print the payload in a dry run, or post it: $1 says it was posted, $2 that it
+# could not be.
+deliver() {
+    if [ "$DRY_RUN" = "true" ]; then
+        if [ -z "$missing" ]; then
+            echo "Dry run: the Mattermost bot secrets are set. This is what would be posted:"
+        else
+            echo "::warning::Dry run: the Mattermost bot secrets $missing are not set. This is what would be posted:"
+        fi
+        # A notes line starting with :: is not a workflow command while it prints.
+        # The channel shows as its secret's name: a run outside GitHub masks
+        # nothing.
+        token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        echo "::stop-commands::$token"
+        jq '{channel_id: "<MATTERMOST_BOT_CHANNEL_ID>"} + .' "$work/payload.json"
+        echo "::$token::"
+        exit 0
+    fi
+
+    # curl reads the server's address and the token, and jq the channel, from
+    # files the shell's own printf writes, readable by this user only.
+    quoted() {
+        local value=${1//\\/\\\\}
+        printf '"%s"' "${value//\"/\\\"}"
+    }
+    {
+        printf 'url = %s\n' "$(quoted "${MATTERMOST_BASE_URL%/}/posts")"
+        printf 'header = %s\n' "$(quoted "Authorization: Bearer $MATTERMOST_BOT_TOKEN")"
+        printf 'header = "Content-Type: application/json"\n'
+    } > "$work/curl.conf"
+    printf '%s' "$MATTERMOST_BOT_CHANNEL_ID" > "$work/channel"
+
+    # Mattermost answers 201 to a post. curl's own messages stay silent: they
+    # could name the server.
+    if jq -c --rawfile channel "$work/channel" '{channel_id: $channel} + .' "$work/payload.json" \
+        | curl -fs --max-time "${MATTERMOST_TIMEOUT:-30}" -X POST -K "$work/curl.conf" --data-binary @- > /dev/null 2>&1; then
+        echo "$1"
+    else
+        echo "::warning::$2"
+    fi
+}
+
+# A failed release run reports its failure whatever HEAD's markers say, except
+# on a merge carrying [bump:none] without a [version:X.Y.Z], which releases
+# nothing.
+if [ "${NOTICE:-}" = "failure" ]; then
+    [ -n "${GITHUB_RUN_ID:-}" ] || fail "GITHUB_RUN_ID is not set"
+    git log -1 --format=%B HEAD 2> /dev/null | tr -d '\r' \
+        | grep -E '^[[:space:]]*(\[[^][]*\][[:space:]]*)+$' | grep -oE '\[[^][]*\]' > "$work/markers"
+    if grep -qxF '[bump:none]' "$work/markers" && ! grep -qE '^\[version:' "$work/markers"; then
+        echo "HEAD carries [bump:none]: the run releases nothing, so no failure is reported"
+        exit 0
+    fi
+    case "${VERSION:-}" in *[!0-9.]*) VERSION="" ;; esac
+    run="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+    job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs" --paginate \
+        --jq '[.jobs[] | select(.conclusion == "failure") | .name][0] // empty' 2> /dev/null | head -n 1)
+    jq -n -c --arg package "$PACKAGE" --arg version "${VERSION:-}" --arg run "$run" --arg job "${job:-the release run}" \
+        '{message: ("**\($package)" + (if $version == "" then "" else " \($version)" end) + "** release failed"
+            + "\n[Run](\($run)) · failed in \($job)")}' > "$work/payload.json" && [ -s "$work/payload.json" ] \
+        || fail "The failure notice could not be built"
+    deliver "Reported the failed release of $PACKAGE in Langsys Logs" "The failed release of $PACKAGE could not be reported in Langsys Logs"
+    exit 0
+fi
 
 # A dry run without a tag takes the latest release's.
 if [ -z "${TAG:-}" ]; then
@@ -125,74 +202,31 @@ jq --arg tag "$TAG" '{release: (. + {tag_name: $tag})}' "$work/found.json" > "$w
 #   close it;
 # - are cut at 3,000 code points, ending in an ellipsis;
 # - have a zero-width space after every @ followed by all, channel or here,
-#   in any letter case, so the post notifies no one however Mattermost splits
-#   the word.
-# A pre-release is what Composer reads as one: its VersionParser::
-# parseStability(), ported below, finds a stability other than stable.
+#   in any letter case and written with character references or not, so the
+#   post notifies no one however Mattermost splits the word.
 jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" '
     def without_trailing_space:
         explode as $c
         | (first(range($c | length - 1; -1; -1) | select($c[.] | IN(9, 10, 11, 12, 13, 32) | not)) // -1) as $last
         | $c[0:$last + 1] | implode;
-    def quiet_mentions: gsub("@(?<w>all|channel|here)"; "@\u200b\(.w)"; "i");
-    def stability:
-        sub("#.+$"; "") as $v
-        | if ($v | startswith("dev-")) or ($v | endswith("-dev")) then "dev"
-          else ($v | ascii_downcase
-                | capture("[._-]?(?:(?<m>stable|beta|b|rc|alpha|a|patch|pl|p)(?:[.-]?[0-9]+)*)?(?<d>[.-]?dev)?(?:\\+.*)?$")) as $c
-            | if ($c.d // "") != "" then "dev"
-              elif ($c.m // "") | IN("beta", "b") then "beta"
-              elif ($c.m // "") | IN("alpha", "a") then "alpha"
-              elif $c.m == "rc" then "RC"
-              else "stable" end
-          end;
+    # Mattermost decodes character references before it looks for mentions,
+    # so the @ and each letter of the word count written as themselves or as
+    # a decimal or hexadecimal reference with any leading zeros, and the @ as
+    # &commat; too. The zero-width space goes after the @ as written.
+    def hex: [recurse(if . >= 16 then . / 16 | floor else empty end) | . % 16] | reverse | map("0123456789abcdef"[.:. + 1]) | add;
+    def references: (explode | .[0]) as $n | "&#0*\($n);|&#x0*\($n | hex);";
+    def letter: "(?:\(.)|\(references)|\(ascii_upcase | references))";
+    def word: explode | map([.] | implode | letter) | add;
+    def quiet_mentions: gsub("(?<at>@|\("@" | references)|&commat;)(?<w>\(["all", "channel", "here"] | map(word) | join("|")))"; "\(.at)\u200b\(.w)"; "i");
     .release.tag_name as $tag
     | (.release.body // "" | split("\r") | join("") | without_trailing_space) as $notes
     | (if ($notes | length) > 3000 then $notes[0:3000] + "…" else $notes end | quiet_mentions) as $notes
     | {message: (
-        "**\($package) \($tag | ltrimstr("v"))**"
-        + (if ($tag | stability) != "stable" then " (pre-release)" else "" end)
-        + " released"
+        "**\($package) \($tag | ltrimstr("v"))** released"
         + "\n[Packagist](https://packagist.org/packages/\($package)#\($tag))"
         + " · [Release notes](https://github.com/\($repo)/releases/tag/\($tag))"
         + (if $notes == "" then "" else "\n\n" + $notes end)
     )}' "$work/release.json" > "$work/payload.json" && [ -s "$work/payload.json" ] \
     || fail "The message for $PACKAGE $TAG could not be built"
 
-if [ "$DRY_RUN" = "true" ]; then
-    if [ -z "$missing" ]; then
-        echo "Dry run: the Mattermost bot secrets are set. This is what would be posted:"
-    else
-        echo "::warning::Dry run: the Mattermost bot secrets $missing are not set. This is what would be posted:"
-    fi
-    # A notes line starting with :: is not a workflow command while it prints.
-    # The channel shows as its secret's name: a run outside GitHub masks
-    # nothing.
-    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-    echo "::stop-commands::$token"
-    jq '{channel_id: "<MATTERMOST_BOT_CHANNEL_ID>"} + .' "$work/payload.json"
-    echo "::$token::"
-    exit 0
-fi
-
-# curl reads the server's address and the token, and jq the channel, from
-# files the shell's own printf writes, readable by this user only.
-quoted() {
-    local value=${1//\\/\\\\}
-    printf '"%s"' "${value//\"/\\\"}"
-}
-{
-    printf 'url = %s\n' "$(quoted "${MATTERMOST_BASE_URL%/}/posts")"
-    printf 'header = %s\n' "$(quoted "Authorization: Bearer $MATTERMOST_BOT_TOKEN")"
-    printf 'header = "Content-Type: application/json"\n'
-} > "$work/curl.conf"
-printf '%s' "$MATTERMOST_BOT_CHANNEL_ID" > "$work/channel"
-
-# Mattermost answers 201 to a post. curl's own messages stay silent: they
-# could name the server.
-if jq -c --rawfile channel "$work/channel" '{channel_id: $channel} + .' "$work/payload.json" \
-    | curl -fs --max-time "${MATTERMOST_TIMEOUT:-30}" -X POST -K "$work/curl.conf" --data-binary @- > /dev/null 2>&1; then
-    echo "Announced $PACKAGE $TAG in Langsys Logs"
-else
-    echo "::warning::$PACKAGE $TAG could not be posted to Langsys Logs"
-fi
+deliver "Announced $PACKAGE $TAG in Langsys Logs" "$PACKAGE $TAG could not be posted to Langsys Logs"

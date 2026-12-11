@@ -1,6 +1,9 @@
 # Changelog
 
-All notable changes to the Langsys PHP SDK are documented here.
+The changes in every version after 2.3.1 are in its GitHub release, on
+[the releases page](https://github.com/langsys/langsys-php/releases): each merge
+to `main` is released with its own notes. This file records the versions up to
+2.3.1.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -790,7 +793,6 @@ First tagged release.
   pollutes the catalog shared with every other Langsys SDK. Use `$params`
   instead. This cannot be detected at runtime; see README.
 
-[Unreleased]: https://github.com/langsys/langsys-php/compare/v2.2.2...HEAD
 [2.3.1]: https://github.com/langsys/langsys-php/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/langsys/langsys-php/compare/v2.2.2...v2.3.0
 [2.2.2]: https://github.com/langsys/langsys-php/compare/v2.2.1...v2.2.2

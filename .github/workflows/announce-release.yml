@@ -3,8 +3,8 @@ name: Release announcement (dry run)
 # Prints the message .github/scripts/announce-release.sh would post for a
 # version in the Langsys Logs channel in Mattermost (spec rule REL-1), without
 # posting it. Run it by hand from the Actions tab with the version's tag. CI
-# runs the same dry run against the latest release on every push and pull
-# request.
+# runs the same dry run against the latest release on every pull request and
+# every merge; the release run (release.yml) runs the script for real.
 
 on:
   workflow_dispatch:
