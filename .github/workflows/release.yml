@@ -7,7 +7,9 @@ name: Release
 # notice there.
 #
 # Markers, on a line of their own, usually the pull request description's
-# last:
+# last, read from the description itself rather than from the merge commit,
+# where GitHub wraps it at 72 columns (a directive line longer than that fails
+# the dry run):
 #   [version:X.Y.Z]   releases exactly that version
 #   [bump:none]       releases nothing; the next release takes it in
 #   [bump:major], [bump:minor], [bump:patch]; with no marker, a patch
@@ -43,20 +45,29 @@ concurrency:
   queue: max
 
 jobs:
-  # The repository's CI, run once on the merge.
+  # The repository's CI, run once on the merge. A called workflow's jobs get
+  # no permission its caller does not grant: the announcement's dry run reads
+  # its run's start.
   ci:
     name: CI
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
     secrets: inherit
+    permissions:
+      contents: read
+      actions: read
 
   release:
     name: Release
     needs: ci
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # The plan looks up the pull request that merged a commit, and the
+    # announcement reads the run's start.
     permissions:
       contents: write
+      pull-requests: read
+      actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
 
@@ -69,6 +80,7 @@ jobs:
       - name: Work out the version and its notes
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           NOTES_FILE: ${{ runner.temp }}/release-notes.md
         run: bash .github/scripts/release-plan.sh
 
@@ -97,7 +109,8 @@ jobs:
         run: bash .github/scripts/announce-release.sh
 
   # A failed run is reported whatever the merge's markers say, except on a
-  # merge carrying [bump:none], which the script reads from HEAD.
+  # merge carrying [bump:none], which the script reads from HEAD as the
+  # release does, through its pull request.
   failure-notice:
     name: Failure notice
     needs: [ci, release]
@@ -105,6 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
       actions: read
 
     steps:
@@ -127,6 +141,11 @@ jobs:
     name: Release (dry run)
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    # An earlier merge is read through its pull request, as the release
+    # reads it.
+    permissions:
+      contents: read
+      pull-requests: read
 
     steps:
       # A pull request checks out the merge GitHub would make, with every tag.
@@ -136,6 +155,7 @@ jobs:
 
       - name: Print the version and notes the merge would release
         env:
+          GH_TOKEN: ${{ github.token }}
           DRY_RUN: 'true'
           NOTES_FILE: ${{ runner.temp }}/release-notes.md
         run: bash .github/scripts/release-plan.sh

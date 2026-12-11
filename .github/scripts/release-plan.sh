@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Work out what a merge to main releases (spec rule REL-2): the version, from
-# the markers on the merge's directive lines and the repository's version
-# tags, and the summary that becomes the GitHub release's notes and the
-# announcement in Langsys Logs.
+# the markers on the directive lines of the merge, read through its pull
+# request (commit-text.sh), and the repository's version tags, and the summary
+# that becomes the GitHub release's notes and the announcement in Langsys
+# Logs.
 #
 # Environment:
 #   NOTES_FILE   where the summary is written; it goes nowhere else
 #   DRY_RUN      "true" only prints the plan. On a pull request, HEAD is the
-#                merge GitHub would make, and its message is the pull
-#                request's title and description, read from the event file,
-#                as the merge commit carries them: the repository titles and
-#                writes a merge commit as its pull request (PR_TITLE and
-#                PR_BODY).
+#                merge GitHub would make: its subject is the pull request's
+#                title and number, "<title> (#<number>)", and its text the
+#                description, both read from the event file,
+#                as the release reads the merge unless the description is
+#                edited after it (the repository titles and writes a merge
+#                commit as its pull request, PR_TITLE and PR_BODY).
 #   GITHUB_EVENT_NAME, GITHUB_EVENT_PATH  the event, whose file gives a pull
 #                request's description (set by GitHub)
+#   GITHUB_REPOSITORY, GH_TOKEN  to look up the pull request that merged a
+#                commit (the job holds pull-requests: read)
 #   GITHUB_OUTPUT  receives the outputs (set by GitHub)
 #
 # Outputs: release ("true" when the run releases), version (X.Y.Z), tag
@@ -23,6 +27,7 @@
 # so a wrong marker shows on the pull request before the merge.
 set -u -o pipefail
 DRY_RUN=${DRY_RUN:-false}
+. "${BASH_SOURCE[0]%/*}/commit-text.sh"
 # A file only release on merge has: this script.
 RELEASES_ON_MERGE=.github/scripts/release-plan.sh
 
@@ -40,15 +45,6 @@ out() {
 [ -n "${NOTES_FILE:-}" ] || fail "NOTES_FILE is not set"
 work=$(mktemp -d "${TMPDIR:-/tmp}/langsys-release.XXXXXX") || fail "No working folder could be made"
 trap 'rm -rf "$work"' EXIT
-
-# A directive line is made of nothing but [...] markers and white space, read
-# without carriage returns, so a marker named in a sentence is never read.
-directive_lines() {
-    tr -d '\r' | grep -E '^[[:space:]]*(\[[^][]*\][[:space:]]*)+$' || true
-}
-markers() {
-    grep -oE '\[[^][]*\]' || true
-}
 
 # Versions are plain X.Y.Z, no number starting with 0 unless it is 0,
 # compared number by number.
@@ -78,13 +74,42 @@ nothing() {
     exit 0
 }
 
+# A commit's text, read once by read_commit into the folder $commit names: a
+# lookup that fails, rather than finding no pull request, fails the run.
+mkdir "$work/texts" || fail "No working folder could be made"
+read_or_fail() {
+    local sha
+    sha=$(git rev-parse --verify --quiet "$1^{commit}") || fail "$1 could not be read"
+    commit=$work/texts/$sha
+    [ ! -f "$commit/read" ] || return 0
+    read_commit "$sha" "$commit"
+    case $? in
+        1) fail "GitHub could not be asked which pull request merged $(git rev-parse --short "$sha")" ;;
+        2) fail "$1 could not be read" ;;
+    esac
+    : > "$commit/read"
+}
+
+head=$work/head
 if [ "$DRY_RUN" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
-    jq -r '.pull_request.title + "\n\n" + (.pull_request.body // "")' "${GITHUB_EVENT_PATH:-}" > "$work/head.msg" 2> /dev/null \
+    mkdir "$head"
+    # The merge commit's subject line is the title as GitHub writes it there.
+    { jq -r '.pull_request | "\(.title | split("\n")[0]) (#\(.number))"' "${GITHUB_EVENT_PATH:-}" > "$head/subject" \
+        && jq -r '.pull_request.body // ""' "${GITHUB_EVENT_PATH:-}" | tr -d '\r' > "$head/text"; } 2> /dev/null \
         || fail "The pull request's description could not be read"
+    read_text "$head"
+    # GitHub writes the description into the merge commit wrapped at 72
+    # columns, so a longer directive line would reach the release split.
+    long=$(directive_lines < "$head/text" | jq -R -r 'select(length > 72)' | head -n 1)
+    [ -z "$long" ] || fail "A directive line of the description is longer than 72 characters, so the merge commit would hold it split and the release would never read it: $long"
 else
-    git log -1 --format=%B HEAD > "$work/head.msg" || fail "HEAD could not be read"
+    read_or_fail HEAD
+    head=$commit
+    if [ -f "$head/edited" ]; then
+        fail "The description of pull request #$(cat "$head/edited") was edited after the merge, so the text it merged is unknown: put the description back as it was merged and re-run"
+    fi
 fi
-directive_lines < "$work/head.msg" | markers > "$work/head.markers"
+markers < "$head/directives" > "$work/head.markers"
 
 # The last version is the highest vX.Y.Z tag, whatever its commit's date.
 git tag --list 'v*' | grep -E "$VERSION_TAG" | sed 's/^v//' | sort_versions > "$work/versions"
@@ -110,13 +135,20 @@ else
     # HEAD's markers decide. Only when they name no version do the markers of
     # every commit since the last version tag count, without [bump:none],
     # which only HEAD can use to withhold a release.
+    # An earlier merge whose description was edited after it is read from its
+    # body: its markers only suggest a bump.
     if grep -qE '^\[(version|bump):' "$work/head.markers"; then
         cp "$work/head.markers" "$work/read"
     else
-        git log -z --format=%B "${last:+v$last..}HEAD" > "$work/messages" || fail "The commits since v$last could not be read"
-        while IFS= read -r -d '' message; do
-            printf '%s\n' "$message" | directive_lines | markers
-        done < "$work/messages" | grep -vxF '[bump:none]' > "$work/read"
+        git rev-list "${last:+v$last..}HEAD" > "$work/since" || fail "The commits since v$last could not be read"
+        HEAD_SHA=$(git rev-parse HEAD) || fail "HEAD could not be read"
+        : > "$work/earlier"
+        while IFS= read -r sha; do
+            [ "$sha" != "$HEAD_SHA" ] || continue
+            read_or_fail "$sha"
+            markers < "$commit/directives" >> "$work/earlier"
+        done < "$work/since"
+        cat "$work/head.markers" "$work/earlier" | { grep -vxF '[bump:none]' || true; } > "$work/read"
     fi
     # A version marker in any letter case, or with spaces inside its
     # brackets, is one: written other than exactly, it fails the run.
@@ -172,25 +204,24 @@ else
     since=$last
 fi
 
-# The summary: with [deploy_summary] on HEAD, HEAD's body, which is the pull
-# request's description; otherwise, or when that leaves nothing, the
-# subjects of the commits since the last version, newest first.
+# The summary: with [deploy_summary] on HEAD, HEAD's text without its
+# directive lines, which for a merge is the pull request's description as it
+# was written; otherwise, or when that leaves nothing, the subjects of the
+# commits since the last version, newest first.
 : > "$NOTES_FILE" || fail "NOTES_FILE could not be written"
 if grep -qxF '[deploy_summary]' "$work/head.markers"; then
-    tr -d '\r' < "$work/head.msg" \
-        | awk 'body { print } !body && /^[[:space:]]*$/ { body = 1 }' \
-        | grep -vE '^[[:space:]]*(\[[^][]*\][[:space:]]*)+$' \
-        | awk 'NF { started = 1 } started { lines[++n] = $0; if (NF) last = n } END { for (i = 1; i <= last; i++) print lines[i] }' \
-        > "$NOTES_FILE"
+    awk 'NF { started = 1 } started { lines[++n] = $0; if (NF) last = n } END { for (i = 1; i <= last; i++) print lines[i] }' \
+        "$head/summary" > "$NOTES_FILE"
 fi
 if [ ! -s "$NOTES_FILE" ]; then
-    git log -z --no-merges --format='%s%x1f%B' "${since:+v$since..}HEAD" > "$work/commits" || fail "The commits since v$since could not be read"
+    git rev-list --no-merges "${since:+v$since..}HEAD" > "$work/commits" || fail "The commits since v$since could not be read"
     count=0
-    while IFS= read -r -d '' commit && [ "$count" -lt 15 ]; do
-        subject=${commit%%$'\x1f'*}
+    while IFS= read -r sha && [ "$count" -lt 15 ]; do
+        subject=$(git log -1 --format=%s "$sha") || fail "The commits since v$since could not be read"
         case "$subject" in 'Release v'* | '[bump:'* | '[version:'*) continue ;; esac
+        read_or_fail "$sha"
         # grep reads to the end, so nothing upstream is cut off mid-write.
-        printf '%s\n' "${commit#*$'\x1f'}" | directive_lines | markers | grep -xF '[skip changelog]' > /dev/null && continue
+        markers < "$commit/directives" | grep -xF '[skip changelog]' > /dev/null && continue
         printf -- '- %s\n' "$subject" >> "$NOTES_FILE"
         count=$((count + 1))
     done < "$work/commits"

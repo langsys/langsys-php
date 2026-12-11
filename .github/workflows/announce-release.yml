@@ -20,6 +20,10 @@ jobs:
   dry-run:
     name: Announcement (dry run)
     runs-on: ubuntu-latest
+    # It reads its run's start for the Duration line.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
 

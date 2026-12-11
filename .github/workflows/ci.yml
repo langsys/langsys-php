@@ -149,11 +149,14 @@ jobs:
   # release's announcement instead, printing it, and fails if the step could
   # not have posted it. tests/Release covers the script's other cases on every
   # PHP leg.
+  # It reads its run's start for the Duration line, so the release run's call
+  # grants actions: read too.
   announce-dry-run:
     name: Release announcement (dry run)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
 
     steps:
       - uses: actions/checkout@v4

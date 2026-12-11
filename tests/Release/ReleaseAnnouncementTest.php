@@ -12,10 +12,10 @@ use PHPUnit\Framework\TestCase;
  * for real; CI and announce-release.yml run it as a dry run.
  *
  * The script runs here as it does on GitHub, against stand-ins: a `gh` that
- * serves the tag's release and the run's jobs, PHP's own web server playing
- * both Packagist and a Mattermost that answers 201 only to the exact post,
- * and wrappers around jq, curl and git that record what each call was
- * given. On CI these tests run on
+ * serves the tag's release, the run's start and jobs, and the pull requests
+ * GitHub lists for HEAD, PHP's own web server playing both Packagist and a
+ * Mattermost that answers 201 only to the exact post, and wrappers around jq,
+ * curl and git that record what each call was given. On CI these tests run on
  * Linux, whose 128 KiB limit on one argument the script must respect; so
  * there they may not skip.
  *
@@ -24,8 +24,11 @@ use PHPUnit\Framework\TestCase;
  */
 class ReleaseAnnouncementTest extends TestCase
 {
-    private const HEADER = '**langsys/langsys-php 2.3.1** released';
-    private const LINKS = '[Packagist](https://packagist.org/packages/langsys/langsys-php#v2.3.1) · [Release notes](https://github.com/langsys/langsys-php/releases/tag/v2.3.1)';
+    /** The post of v2.3.1 above its notes, as the Langsys API's deploy notice is laid out. */
+    private const HEADER = '##### langsys/langsys-php - :rocket: Release v2.3.1 successful';
+    private const FACTS = "`Version` 2.3.1\n"
+        . "`Registry` [Packagist](https://packagist.org/packages/langsys/langsys-php#v2.3.1)\n"
+        . "`Release notes` [GitHub](https://github.com/langsys/langsys-php/releases/tag/v2.3.1)";
 
     /**
      * Every secret holds this, so a test can see that none is printed: the
@@ -64,9 +67,12 @@ class ReleaseAnnouncementTest extends TestCase
         // gh, answering only the calls the script has to make, recording each
         // and whether a secret reached its environment, and refusing any
         // other: a run's jobs, from $FAKE_JOBS through its --jq filter; the
-        // latest release; and a tag's release, which is $FAKE_RELEASE's file
-        // when the tag is its tag_name, a 404 for "404", or a failure. Every
-        // tool the stand-ins run themselves is named by its full path.
+        // run's start, $FAKE_RUN_STARTED, or a failure when it is not set; the
+        // pull requests GitHub lists for a commit, $FAKE_PULLS's file, a
+        // failure for "fail", or none when it is not set; the latest release;
+        // and a tag's release, which is $FAKE_RELEASE's file when the tag is
+        // its tag_name, a 404 for "404", or a failure. Every tool the
+        // stand-ins run themselves is named by its full path.
         $jq = trim((string) shell_exec('command -v jq'));
         file_put_contents(self::$dir . '/bin/gh', implode("\n", [
             '#!/bin/sh',
@@ -78,6 +84,17 @@ class ReleaseAnnouncementTest extends TestCase
             '        [ -n "$FAKE_JOBS" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
             '        filter=; previous=; for a in "$@"; do [ "$previous" = --jq ] && filter=$a; previous=$a; done',
             '        exec ' . escapeshellarg($jq) . ' -r "$filter" "$FAKE_JOBS" ;;',
+            '    "api repos/langsys/langsys-php/actions/runs/"[0-9]*" --jq .run_started_at")',
+            '        [ "$#" -eq 4 ] || refuse "$@"',
+            '        [ -n "$FAKE_RUN_STARTED" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
+            '        echo "$FAKE_RUN_STARTED"; exit 0 ;;',
+            '    "api --paginate repos/langsys/langsys-php/commits/"*"/pulls?per_page=100")',
+            '        [ "$#" -eq 3 ] || refuse "$@"',
+            '        case "$FAKE_PULLS" in',
+            '            "") echo "[]"; exit 0 ;;',
+            '            fail) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;',
+            '        esac',
+            '        exec /bin/cat "$FAKE_PULLS" ;;',
             '    "api repos/langsys/langsys-php/releases/latest") tag= ;;',
             '    "api repos/langsys/langsys-php/releases/tags/v"*) tag=${2#repos/langsys/langsys-php/releases/tags/}; [ "$#" -eq 2 ] || refuse "$@" ;;',
             '    *) refuse "$@" ;;',
@@ -235,7 +252,13 @@ PHP
         $this->assertSame('Bearer ' . self::TOKEN, $run['posts'][0]['authorization']);
         $this->assertSame('application/json', $run['posts'][0]['type']);
         $this->assertSame(
-            ['channel_id' => self::CHANNEL, 'message' => self::HEADER . "\n" . self::LINKS . "\n\nShort notes."],
+            ['channel_id' => self::CHANNEL, 'message' => "##### langsys/langsys-php - :rocket: Release v2.3.1 successful\n"
+                . "`Version` 2.3.1\n"
+                . "`Registry` [Packagist](https://packagist.org/packages/langsys/langsys-php#v2.3.1)\n"
+                . "`Release notes` [GitHub](https://github.com/langsys/langsys-php/releases/tag/v2.3.1)\n"
+                . "\n"
+                . "**Changes:**\n"
+                . 'Short notes.'],
             json_decode($run['posts'][0]['body'], true)
         );
         $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
@@ -326,7 +349,7 @@ PHP
         $this->assertStringContainsString('Reported the failed release of langsys/langsys-php in Langsys Logs', $run['output']);
         $this->assertCount(1, $run['posts'], $run['output']);
         $this->assertSame(['channel_id' => self::CHANNEL, 'message' => $message], json_decode($run['posts'][0]['body'], true));
-        $this->assertStringStartsWith('api repos/langsys/langsys-php/actions/runs/4242/attempts/2/jobs ', $run['gh'][0] ?? '');
+        $this->assertCount(1, preg_grep('#^api repos/langsys/langsys-php/actions/runs/4242/attempts/2/jobs #', $run['gh']), implode("\n", $run['gh']));
         $this->assertStringNotContainsStringIgnoringCase(self::SECRET, $run['output']);
         $this->assertContains('curl post', $run['calls'], 'The post went around the recorder.');
         $this->assertSame([], preg_grep('/secret/', $run['calls']), 'A program the script ran was handed a secret.');
@@ -334,36 +357,92 @@ PHP
 
     public function failureProvider(): array
     {
-        $run = '[Run](https://github.com/langsys/langsys-php/actions/runs/4242)';
+        $run = '`Run` [4242](https://github.com/langsys/langsys-php/actions/runs/4242)';
 
         return [
             'failing at its tests, before it has a version' => [
                 null, "Merge pull request #7\n\nThe description.\n\n[bump:minor]", 'CI / PHP 8.3 (ubuntu-latest)',
-                "**langsys/langsys-php** release failed\n$run · failed in CI / PHP 8.3 (ubuntu-latest)",
+                "##### langsys/langsys-php - :rotating_light: Release failed\n`Failed at` CI / PHP 8.3 (ubuntu-latest)\n$run",
             ],
             'failing at its publish, with [skip notification] on HEAD' => [
                 '2.4.0', "Merge pull request #8\n\n[bump:minor] [skip notification]", 'Release',
-                "**langsys/langsys-php 2.4.0** release failed\n$run · failed in Release",
+                "##### langsys/langsys-php - :rotating_light: Release v2.4.0 failed\n`Version` 2.4.0\n`Failed at` Release\n$run",
             ],
             'with [bump:none] beside a [version:X.Y.Z], which releases' => [
                 '3.0.0', "Merge pull request #9\n\n[version:3.0.0] [bump:none]", 'Release',
-                "**langsys/langsys-php 3.0.0** release failed\n$run · failed in Release",
+                "##### langsys/langsys-php - :rotating_light: Release v3.0.0 failed\n`Version` 3.0.0\n`Failed at` Release\n$run",
             ],
         ];
     }
 
     /**
-     * A merge carrying [bump:none] releases nothing, so its failing run
-     * reports nothing.
+     * A merge carrying [bump:none] on a line of its pull request's
+     * description releases nothing, so its failing run reports nothing, and
+     * reads nothing of the run.
      */
     public function testAFailedRunOfAMergeThatReleasesNothingIsNotReported(): void
     {
-        $run = $this->run_('fail', $this->failure(null, "Merge pull request #10\n\nWaiting for the others.\n\n[bump:none]", 'CI / Syntax check'));
+        list($head, $pulls) = $this->merged('Wait for the others', "Waiting for the others.\n\n[bump:none]", 10);
+        $run = $this->run_('fail', $this->failure(null, $head, 'CI / Syntax check', $pulls));
 
         $this->assertSame(0, $run['exit'], $run['output']);
         $this->assertStringContainsString('HEAD carries [bump:none]', $run['output']);
         $this->assertSame([], $run['posts']);
-        $this->assertSame([], $run['gh']);
+        $this->assertSame(['pulls of HEAD'], $this->lookups($run));
+    }
+
+    /**
+     * HEAD's markers are read as the release reads them, through the pull
+     * request that merged it: a [bump:none] that GitHub's wrap leaves alone
+     * on a line of the merge commit, out of a sentence of the description,
+     * is no marker, so the failure is reported. The control: read from the
+     * body, as for a commit no pull request merged, it silences the notice.
+     */
+    public function testAMarkerTheWrapLeavesAloneOnALineDoesNotSilenceTheNotice(): void
+    {
+        list($head, $pulls) = $this->merged('Explain the markers', "The description.\n\n" . $this->sentenceTheWrapSplits('[bump:none]'), 13);
+        $this->assertContains('[bump:none]', explode("\n", $head));
+
+        $run = $this->run_('fail', $this->failure('2.4.0', $head, 'Release', $pulls));
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertCount(1, $run['posts'], $run['output']);
+        $this->assertStringStartsWith('##### langsys/langsys-php - :rotating_light: Release v2.4.0 failed', json_decode($run['posts'][0]['body'], true)['message']);
+        $this->assertSame('pulls of HEAD', $this->lookups($run)[0] ?? null);
+
+        $control = $this->run_('fail', $this->failure('2.4.0', $head, 'Release'));
+        $this->assertStringContainsString('HEAD carries [bump:none]', $control['output']);
+        $this->assertSame([], $control['posts']);
+    }
+
+    /**
+     * Where the release fails reading HEAD, the notice still goes out on
+     * what the merge commit holds: a lookup GitHub does not answer, or a
+     * description edited after the merge, is read as HEAD's body.
+     *
+     * @dataProvider unreadPullRequestProvider
+     */
+    public function testWhereThePullRequestCannotBeReadTheNoticeReadsTheBody(string $body, $pulls, bool $reported): void
+    {
+        $run = $this->run_('fail', $this->failure('2.4.0', "Add a feature (#14)\n\n" . $body, 'Release', $pulls));
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringNotContainsString('::warning::', $run['output']);
+        $this->assertCount($reported ? 1 : 0, $run['posts'], $run['output']);
+        $this->assertSame('pulls of HEAD', $this->lookups($run)[0] ?? null);
+    }
+
+    public function unreadPullRequestProvider(): array
+    {
+        return [
+            'a lookup that fails, on a body that releases' => ["The feature.\n\n[bump:minor]", 'fail', true],
+            'a lookup that fails, on a body carrying [bump:none]' => ["The feature.\n\n[bump:none]", 'fail', false],
+            'a description given a [bump:none] after the merge' => [
+                "The feature.\n\n[bump:minor]", [$this->pull(14, "The feature.\n\n[bump:minor]\n[bump:none]")], true,
+            ],
+            'a description whose [bump:none] was taken out after the merge' => [
+                "The feature.\n\n[bump:none]", [$this->pull(14, 'The feature.')], false,
+            ],
+        ];
     }
 
     /**
@@ -376,9 +455,74 @@ PHP
 
         $this->assertCount(1, $run['posts'], $run['output']);
         $this->assertSame(
-            "**langsys/langsys-php 2.4.0** release failed\n[Run](https://github.com/langsys/langsys-php/actions/runs/4242) · failed in the release run",
+            "##### langsys/langsys-php - :rotating_light: Release v2.4.0 failed\n`Version` 2.4.0\n`Failed at` the release run\n"
+            . '`Run` [4242](https://github.com/langsys/langsys-php/actions/runs/4242)',
             json_decode($run['posts'][0]['body'], true)['message']
         );
+    }
+
+    /**
+     * Every post ends its facts with the seconds since its run started, read
+     * from the run: a success, above its notes or, with none, at the end;
+     * and a failure. A clock behind the run's start gives no negative time.
+     */
+    public function testThePostGivesTheSecondsSinceTheRunStarted(): void
+    {
+        $started = function (int $ago): array {
+            return ['GITHUB_RUN_ID' => '4242', 'FAKE_RUN_STARTED' => gmdate('Y-m-d\TH:i:s\Z', time() - $ago)];
+        };
+        $read = 'api repos/langsys/langsys-php/actions/runs/4242 --jq .run_started_at';
+
+        $start = microtime(true);
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), $started(125));
+        $seconds = $this->duration($run, 125, $start);
+        $this->assertSame($this->announcement('v2.3.1', 'Notes.', $seconds), json_decode($run['posts'][0]['body'], true)['message']);
+        $this->assertContains($read, $run['gh']);
+
+        $start = microtime(true);
+        $run = $this->run_('404', ['TAG' => 'v2.3.1'] + $started(125));
+        $seconds = $this->duration($run, 125, $start);
+        $this->assertSame($this->announcement('v2.3.1', '', $seconds), json_decode($run['posts'][0]['body'], true)['message']);
+        $this->assertStringEndsWith("\n`Duration` {$seconds}s", json_decode($run['posts'][0]['body'], true)['message']);
+
+        $start = microtime(true);
+        $run = $this->run_('fail', $started(3725) + $this->failure('2.4.0', 'Merge pull request #12', 'Release'));
+        $seconds = $this->duration($run, 3725, $start);
+        $this->assertSame(
+            "##### langsys/langsys-php - :rotating_light: Release v2.4.0 failed\n`Version` 2.4.0\n`Failed at` Release\n"
+            . "`Run` [4242](https://github.com/langsys/langsys-php/actions/runs/4242)\n`Duration` {$seconds}s",
+            json_decode($run['posts'][0]['body'], true)['message']
+        );
+
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), $started(-100));
+        $this->assertSame(0, $this->duration($run, 0, microtime(true)));
+    }
+
+    /**
+     * A run whose start cannot be read, and one outside GitHub, with no run
+     * to read, post without the Duration line.
+     *
+     * @dataProvider unreadStartProvider
+     */
+    public function testARunWhoseStartIsNotReadPostsWithoutTheDuration(array $env, bool $asked): void
+    {
+        $run = $this->run_($this->release('v2.3.1', 'Notes.'), $env);
+
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringNotContainsString('::warning::', $run['output']);
+        $this->assertCount(1, $run['posts'], $run['output']);
+        $this->assertSame($this->announcement('v2.3.1', 'Notes.'), json_decode($run['posts'][0]['body'], true)['message']);
+        $this->assertSame($asked, (bool) preg_grep('#/actions/runs/#', $run['gh']));
+    }
+
+    public function unreadStartProvider(): array
+    {
+        return [
+            'GitHub does not answer' => [['GITHUB_RUN_ID' => '4242'], true],
+            'GitHub answers what is not a time' => [['GITHUB_RUN_ID' => '4242', 'FAKE_RUN_STARTED' => 'null'], true],
+            'outside GitHub, with no run' => [['FAKE_RUN_STARTED' => '2026-12-11T17:20:53Z'], false],
+            'a run id that is not a number' => [['GITHUB_RUN_ID' => '42/../1', 'FAKE_RUN_STARTED' => '2026-12-11T17:20:53Z'], false],
+        ];
     }
 
     /**
@@ -413,7 +557,7 @@ PHP
 
         $this->assertSame(0, $run['exit'], $run['output']);
         $this->assertCount(1, $run['posts'], $run['output']);
-        $this->assertSame(self::HEADER . "\n" . self::LINKS, json_decode($run['posts'][0]['body'], true)['message']);
+        $this->assertSame(self::HEADER . "\n" . self::FACTS, json_decode($run['posts'][0]['body'], true)['message']);
     }
 
     public function testAServerAddressEndingInASlashPostsToTheSameEndpoint(): void
@@ -427,14 +571,14 @@ PHP
     }
 
     /**
-     * The notes come last, a blank line under the links.
+     * The notes come last, under a blank line and the Changes line.
      *
      * @dataProvider notesProvider
      */
     public function testTheNotesAsAnnounced(string $body, ?string $notes): void
     {
         $this->assertSame(
-            self::HEADER . "\n" . self::LINKS . ($notes === null ? '' : "\n\n" . $notes),
+            self::HEADER . "\n" . self::FACTS . ($notes === null ? '' : "\n\n**Changes:**\n" . $notes),
             $this->dryRunMessage($this->release('v2.3.1', $body))
         );
     }
@@ -445,8 +589,8 @@ PHP
         $fence = "Intro\n```php\n";
 
         return [
-            'none leave the post ending at the links' => ['', null],
-            'only blank lines and carriage returns leave the post ending at the links' => ["\r\n\n  \r\n", null],
+            'none leave the post ending at its last fact' => ['', null],
+            'only blank lines and carriage returns leave the post ending at its last fact' => ["\r\n\n  \r\n", null],
             'carriage returns and trailing blank lines go' => ["One\r\nTwo\r\n\r\n", "One\nTwo"],
             'exactly 3,000 code points stay whole' => [str_repeat('é', 3000), str_repeat('é', 3000)],
             'more are cut at 3,000 code points, not bytes' => [str_repeat('é', 3001), str_repeat('é', 3000) . '…'],
@@ -486,7 +630,7 @@ PHP
         ];
         foreach ($renderings as $renderer => $html) {
             $this->assertStringContainsString('<a href="https://packagist.org/packages/langsys/langsys-php#v2.3.1">Packagist</a>', $html, $renderer);
-            $this->assertStringContainsString('<a href="https://github.com/langsys/langsys-php/releases/tag/v2.3.1">Release notes</a>', $html, $renderer);
+            $this->assertStringContainsString('<a href="https://github.com/langsys/langsys-php/releases/tag/v2.3.1">GitHub</a>', $html, $renderer);
         }
     }
 
@@ -514,10 +658,10 @@ PHP
     {
         $this->needRenderers();
         $message = $this->dryRunMessage($this->release('v2.3.1', $body));
-        $above = self::HEADER . "\n" . self::LINKS . "\n\n";
+        $above = self::HEADER . "\n" . self::FACTS . "\n\n**Changes:**\n";
         $this->assertStringStartsWith($above, $message);
         $this->assertStringEndsWith($end, $message);
-        $below = self::HEADER . "\n" . substr($message, strlen($above)) . "\n\n" . self::LINKS;
+        $below = self::HEADER . "\n\n**Changes:**\n" . substr($message, strlen($above)) . "\n\n" . self::FACTS;
 
         $this->assertStringNotContainsString('<a href=', (string) (new \League\CommonMark\CommonMarkConverter())->convert($below));
     }
@@ -539,7 +683,7 @@ PHP
     {
         $message = $this->dryRunMessage($this->release('v2.4.0-beta1', 'Notes.', true));
 
-        $this->assertStringStartsWith("**langsys/langsys-php 2.4.0-beta1** released\n", $message);
+        $this->assertStringStartsWith("##### langsys/langsys-php - :rocket: Release v2.4.0-beta1 successful\n`Version` 2.4.0-beta1\n", $message);
     }
 
     /**
@@ -711,12 +855,7 @@ PHP
         $this->assertSame(['api repos/langsys/langsys-php/releases/latest', 'api repos/langsys/langsys-php/releases/tags/v2.4.0'], $run['gh']);
         $this->assertStringContainsString('Packagist lists langsys/langsys-php v2.4.0', $run['output']);
         $this->assertStringNotContainsString('::warning::', $run['output']);
-        $this->assertSame(
-            "**langsys/langsys-php 2.4.0** released\n"
-            . '[Packagist](https://packagist.org/packages/langsys/langsys-php#v2.4.0) · [Release notes](https://github.com/langsys/langsys-php/releases/tag/v2.4.0)'
-            . "\n\nNotes of 2.4.0.",
-            $this->printedPayload($run['output'])['message']
-        );
+        $this->assertSame($this->announcement('v2.4.0', 'Notes of 2.4.0.'), $this->printedPayload($run['output'])['message']);
     }
 
     /**
@@ -756,7 +895,7 @@ PHP
         $this->assertSame(0, $run['exit'], $run['output']);
         $this->assertCount(1, $run['posts'], $run['output']);
         $this->assertSame(
-            self::HEADER . "\n" . self::LINKS . "\n\n" . $kept . str_repeat('é', 3000 - strlen($kept)) . '…',
+            self::HEADER . "\n" . self::FACTS . "\n\n**Changes:**\n" . $kept . str_repeat('é', 3000 - strlen($kept)) . '…',
             json_decode($run['posts'][0]['body'], true)['message']
         );
         $this->assertFileDoesNotExist('/tmp/langsys-pwned');
@@ -832,8 +971,8 @@ PHP
 
     /**
      * A manual run with a tag is a dry run, handed only whether each secret
-     * is set. It fails when it fails, and its time limit outlasts the wait for
-     * Packagist.
+     * is set, and may read its run's start. It fails when it fails, and its
+     * time limit outlasts the wait for Packagist.
      */
     public function testAManualRunIsADryRunHandedNoSecret(): void
     {
@@ -841,6 +980,7 @@ PHP
         $step = $this->scriptStep($job);
         preg_match('/\$\{PACKAGIST_WAIT:-(\d+)\}/', $this->script(), $wait);
 
+        $this->assertSame(['contents' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $job);
         $this->assertArrayNotHasKey('if', $step);
         $this->assertArrayNotHasKey('continue-on-error', $job);
@@ -859,7 +999,7 @@ PHP
     /**
      * CI runs the dry run against the latest release on every pull request
      * and, called from the release run, on every merge, handed no secret, and
-     * fails when it fails.
+     * fails when it fails. It may read its run's start.
      */
     public function testCiRunsTheDryRunOnEveryMergeAndPullRequest(): void
     {
@@ -872,7 +1012,7 @@ PHP
         $this->assertArrayHasKey('workflow_call', $ci['on']);
         $this->assertSame('./.github/workflows/ci.yml', $caller['uses'] ?? null);
         $this->assertSame('inherit', $caller['secrets'] ?? null);
-        $this->assertSame(['contents' => 'read'], $job['permissions'] ?? null);
+        $this->assertSame(['contents' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $job);
         $this->assertArrayNotHasKey('continue-on-error', $job);
         $this->assertArrayNotHasKey('if', $step);
@@ -891,7 +1031,8 @@ PHP
      * The release run announces the version it made, after the tag and the
      * release, only when they succeeded and HEAD's markers allow it. The
      * step never fails the release, and its time limit outlasts the wait for
-     * Packagist. It is handed each secret under the name the script reads.
+     * Packagist. It is handed each secret under the name the script reads,
+     * and may read its run's start.
      */
     public function testTheReleaseRunAnnouncesTheVersionItMade(): void
     {
@@ -902,6 +1043,7 @@ PHP
         }, $job['steps']);
         preg_match('/\$\{PACKAGIST_WAIT:-(\d+)\}/', $this->script(), $wait);
 
+        $this->assertSame('read', $job['permissions']['actions'] ?? null);
         $this->assertGreaterThan(array_search('bash .github/scripts/publish-release.sh', $runs, true), array_search('bash .github/scripts/announce-release.sh', $runs, true));
         $this->assertSame("steps.plan.outputs.release == 'true' && steps.plan.outputs.notify == 'true'", $step['if'] ?? null);
         $this->assertSame('true', $step['continue-on-error'] ?? null);
@@ -919,8 +1061,9 @@ PHP
     /**
      * The failure notice runs only when a merge's run failed, never on a
      * pull request or a manual run, and never fails anything itself. It
-     * reads which job failed from the run, and is handed each secret under
-     * the name the script reads.
+     * reads which job failed and when the run started from the run, and the
+     * pull request that merged HEAD, and is handed each secret under the
+     * name the script reads.
      */
     public function testTheFailureNoticeRunsOnlyWhenAReleaseRunFailed(): void
     {
@@ -931,7 +1074,7 @@ PHP
         $this->assertSame("failure() && github.event_name == 'push'", $job['if'] ?? null);
         // HEAD's markers are read from the checkout.
         $this->assertSame('actions/checkout@v4', $job['steps'][0]['uses'] ?? null);
-        $this->assertSame(['contents' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
+        $this->assertSame(['contents' => 'read', 'pull-requests' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
         $this->assertArrayNotHasKey('if', $step);
         $this->assertSame('true', $step['continue-on-error'] ?? null);
         $this->assertIsNumeric($step['timeout-minutes'] ?? null);
@@ -1002,6 +1145,98 @@ PHP
         ];
     }
 
+    /**
+     * The post of $tag with $notes, as the Langsys API's deploy notice is
+     * laid out, with a Duration line when $duration is given.
+     */
+    private function announcement(string $tag, string $notes = '', ?int $duration = null): string
+    {
+        $version = substr($tag, 1);
+
+        return "##### langsys/langsys-php - :rocket: Release v$version successful\n"
+            . "`Version` $version\n"
+            . "`Registry` [Packagist](https://packagist.org/packages/langsys/langsys-php#$tag)\n"
+            . "`Release notes` [GitHub](https://github.com/langsys/langsys-php/releases/tag/$tag)"
+            . ($duration === null ? '' : "\n`Duration` {$duration}s")
+            . ($notes === '' ? '' : "\n\n**Changes:**\n" . $notes);
+    }
+
+    /**
+     * The Duration line's seconds in the run's one post, checked to lie
+     * between $ago and $ago plus the time since $start.
+     */
+    private function duration(array $run, int $ago, float $start): int
+    {
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertCount(1, $run['posts'], $run['output']);
+        $message = json_decode($run['posts'][0]['body'], true)['message'];
+        $this->assertSame(1, preg_match('/\n`Duration` (\d+)s(\n|$)/', $message, $m), $message);
+        $this->assertGreaterThanOrEqual($ago, (int) $m[1], $message);
+        $this->assertLessThanOrEqual($ago + (int) ceil(microtime(true) - $start) + 1, (int) $m[1], $message);
+
+        return (int) $m[1];
+    }
+
+    /** Pull request #$number, merged as HEAD, as GitHub lists it. */
+    private function pull(int $number, string $description): array
+    {
+        return ['number' => $number, 'merge_commit_sha' => 'HEAD', 'merged_at' => '2026-12-11T17:20:50Z', 'body' => $description];
+    }
+
+    /**
+     * A pull request merged as HEAD: the merge commit's message, and the
+     * pull requests GitHub lists for it, another one among them.
+     *
+     * @return array{0: string, 1: array}
+     */
+    private function merged(string $title, string $description, int $number): array
+    {
+        return ["$title (#$number)\n\n" . $this->wrap($description), [
+            ['number' => $number + 1, 'merge_commit_sha' => str_repeat('e', 40), 'merged_at' => null, 'body' => '[bump:none]'],
+            $this->pull($number, $description),
+        ]];
+    }
+
+    /**
+     * A description as GitHub writes it into a merge commit: carriage
+     * returns gone, and every line longer than 72 columns broken at its
+     * spaces, the lines a break makes losing their indentation.
+     */
+    private function wrap(string $description): string
+    {
+        $lines = [];
+        foreach (explode("\n", str_replace("\r", '', $description)) as $line) {
+            $lines[] = mb_strlen($line) > 72 ? wordwrap($line, 72, "\n", false) : $line;
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * A sentence naming $marker that GitHub's wrap leaves alone on a line:
+     * the words before it fill 70 columns, and a link longer than the rest
+     * of the line follows it.
+     */
+    private function sentenceTheWrapSplits(string $marker): string
+    {
+        $before = 'This merge names the marker only in a sentence, to explain it';
+        while (strlen($before) < 70) {
+            $before .= ' x';
+        }
+        $sentence = "$before $marker https://example.com/" . str_repeat('x', 60);
+        $this->assertContains($marker, explode("\n", $this->wrap($sentence)));
+
+        return $sentence;
+    }
+
+    /** What the run asked of GitHub, its lookup of HEAD's pull requests named so. */
+    private function lookups(array $run): array
+    {
+        return array_map(function ($line) use ($run) {
+            return $line === "api --paginate repos/langsys/langsys-php/commits/{$run['head']}/pulls?per_page=100" ? 'pulls of HEAD' : $line;
+        }, $run['gh']);
+    }
+
     /** What a real run is handed for each secret. */
     private function secretsGiven(): array
     {
@@ -1015,9 +1250,12 @@ PHP
 
     /**
      * What the failure notice is handed: the run's id and attempt, its jobs
-     * as GitHub lists them with $failed failed, and HEAD's message.
+     * as GitHub lists them with $failed failed, HEAD's message, and the pull
+     * requests GitHub lists for HEAD: none, 'fail', or a list.
+     *
+     * @param array|string|null $pulls
      */
-    private function failure(?string $version, string $head, string $failed): array
+    private function failure(?string $version, string $head, string $failed, $pulls = null): array
     {
         $jobs = self::$dir . '/jobs.json';
         file_put_contents($jobs, json_encode(['total_count' => 3, 'jobs' => [
@@ -1034,6 +1272,7 @@ PHP
             'GITHUB_RUN_ATTEMPT' => '2',
             'FAKE_JOBS' => $jobs,
             'HEAD' => $head,
+            'PULLS' => $pulls,
         ];
     }
 
@@ -1054,10 +1293,11 @@ PHP
      * answers with STATUS (201 to the exact post unless given), or does not
      * listen for 'closed'. A variable given as null is not set. HEAD, when
      * given, is the message of the one commit of a repository the script
-     * runs in.
+     * runs in, and PULLS the pull requests GitHub lists for it, each
+     * merge_commit_sha 'HEAD' standing for its sha, or 'fail'.
      *
      * @param array|string $release
-     * @return array{exit: int, output: string, posts: array, calls: string[], gh: string[]}
+     * @return array{exit: int, output: string, posts: array, calls: string[], gh: string[], head: ?string}
      */
     private function run_($release, array $env = []): array
     {
@@ -1101,6 +1341,7 @@ PHP
         // HEAD, when given, is the message of the one commit of a repository
         // the script runs in.
         $cwd = self::$dir;
+        $head = null;
         if (isset($env['HEAD'])) {
             $cwd = self::$dir . '/repo';
             exec('rm -rf ' . escapeshellarg($cwd));
@@ -1108,7 +1349,19 @@ PHP
             file_put_contents(self::$dir . '/head.msg', $env['HEAD']);
             exec('cd ' . escapeshellarg($cwd) . ' && git init -q && git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty --cleanup=verbatim -F ' . escapeshellarg(self::$dir . '/head.msg') . ' 2>&1', $out, $status);
             $this->assertSame(0, $status, implode("\n", $out));
+            $head = trim((string) shell_exec('git -C ' . escapeshellarg($cwd) . ' rev-parse HEAD'));
             unset($env['HEAD']);
+        }
+        @unlink(self::$dir . '/pulls.json');
+        if (isset($env['PULLS'])) {
+            if (is_array($env['PULLS'])) {
+                file_put_contents(self::$dir . '/pulls.json', json_encode(array_map(function ($pull) use ($head) {
+                    return ['merge_commit_sha' => $pull['merge_commit_sha'] === 'HEAD' ? $head : $pull['merge_commit_sha']] + $pull;
+                }, $env['PULLS'])));
+                $env['PULLS'] = self::$dir . '/pulls.json';
+            }
+            $env['FAKE_PULLS'] = $env['PULLS'];
+            unset($env['PULLS']);
         }
 
         $process = proc_open(
@@ -1145,7 +1398,7 @@ PHP
             $posts[] = json_decode($line, true);
         }
 
-        return ['exit' => $exit, 'output' => $output, 'posts' => $posts, 'calls' => $this->takeLog('calls.log'), 'gh' => $this->takeLog('gh.log')];
+        return ['exit' => $exit, 'output' => $output, 'posts' => $posts, 'calls' => $this->takeLog('calls.log'), 'gh' => $this->takeLog('gh.log'), 'head' => $head];
     }
 
     private function takeLog(string $name): array

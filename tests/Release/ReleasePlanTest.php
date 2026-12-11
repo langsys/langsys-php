@@ -11,10 +11,12 @@ use PHPUnit\Framework\TestCase;
  *
  * .github/scripts/release-plan.sh works out the version and the release's
  * notes. It runs here in git histories built for each case, as a push to
- * main runs it. publish-release.sh tags the
- * version and makes the GitHub release, against a stand-in gh. The workflow
- * is checked too, since a script test passes whatever wraps the script. No
- * Langsys API answers here (CONF-2's n/a (pure)).
+ * main runs it, against a stand-in GitHub API that answers the pull-request
+ * lookup of the commits each case names and refuses every other request.
+ * publish-release.sh tags the version and makes the GitHub release, against
+ * a stand-in gh. The workflow is checked too, since a script test passes
+ * whatever wraps the script. No Langsys API answers here (CONF-2's n/a
+ * (pure)).
  */
 final class ReleasePlanTest extends TestCase
 {
@@ -42,7 +44,28 @@ final class ReleasePlanTest extends TestCase
         $this->dir = sys_get_temp_dir() . '/langsys-release-' . getmypid() . '-' . mt_rand();
         $this->repo = $this->dir . '/repo';
         mkdir($this->dir . '/tmp', 0777, true);
+        mkdir($this->dir . '/pulls');
+        mkdir($this->dir . '/lookup');
         mkdir($this->repo);
+
+        // GitHub's pull-request lookup of a commit, answered from
+        // pulls/<sha>.json, or with a server error for pulls/<sha>.fail; any
+        // other request is refused.
+        file_put_contents($this->dir . '/lookup/gh', implode("\n", [
+            '#!/bin/sh',
+            'echo "$*" >> "$GH_LOG"',
+            'refuse() { echo "gh: refused: $*" >&2; exit 1; }',
+            '[ "$#" -eq 3 ] && [ "$1 $2" = "api --paginate" ] || refuse "$@"',
+            'sha=${3#repos/langsys/langsys-php/commits/}',
+            'sha=${sha%/pulls?per_page=100}',
+            '[ "repos/langsys/langsys-php/commits/$sha/pulls?per_page=100" = "$3" ] || refuse "$@"',
+            'case "$sha" in *[!0-9a-f]*) refuse "$@" ;; esac',
+            '[ ! -f "$PULLS_DIR/$sha.fail" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }',
+            '[ -f "$PULLS_DIR/$sha.json" ] || refuse "$@"',
+            'cat "$PULLS_DIR/$sha.json"',
+            '',
+        ]));
+        chmod($this->dir . '/lookup/gh', 0755);
     }
 
     protected function tearDown(): void
@@ -392,6 +415,7 @@ final class ReleasePlanTest extends TestCase
         $this->commit('[version:2.0.0] said in a subject');
         $this->clock += 60;
         $this->git('merge', '-q', '--no-ff', 'topic', '-m', "Merge branch topic\n\n[deploy_summary]");
+        $this->pulls($this->rev('HEAD'), []);
         $plan = $this->plan();
 
         $this->assertReleases('1.4.3', $plan);
@@ -473,17 +497,259 @@ final class ReleasePlanTest extends TestCase
      */
     public function testAParserReadingMarkersAnywhereFailsTheSentenceVector(): void
     {
-        $script = file_get_contents($this->root() . '/.github/scripts/release-plan.sh');
-        $line = "tr -d '\\r' | grep -E '^[[:space:]]*(\\[[^][]*\\][[:space:]]*)+$' || true";
-        $this->assertSame(1, substr_count($script, $line));
-        $anywhere = $this->dir . '/anywhere.sh';
-        file_put_contents($anywhere, str_replace($line, "tr -d '\\r'", $script));
+        $anywhere = $this->scripts(['commit-text.sh' => ["tr -d '\\r' | grep -E \"\$DIRECTIVE_LINE\" || true" => "tr -d '\\r'"]]);
 
         $this->history('v1.4.2');
         $this->commit("Merge pull request #3\n\nThis is not a [bump:minor], only a fix.");
 
         $this->assertReleases('1.4.3', $this->plan());
         $this->assertReleases('1.5.0', $this->plan([], $anywhere));
+    }
+
+    // ------------------------------------------------------------------
+    // A merge, read through its pull request.
+
+    /**
+     * GitHub writes a merge commit's body from the description wrapped at 72
+     * columns, so a merge is read through its pull request: the notes are
+     * the description as written, its 200-column line and its nested bullet
+     * whole, and only the merge is looked up.
+     */
+    public function testAMergeIsReadThroughItsPullRequest(): void
+    {
+        $this->history('v1.4.2');
+        $this->commit('Fix a bug');
+        $long = 'One line of the description runs on past the 72 columns GitHub wraps a merge commit at,' . str_repeat(' and on', 16) . ' to here.';
+        $nested = '  - A nested bullet whose text runs past the 72 columns of the wrap, so its tail would lose its indentation.';
+        $description = "### Fixed\r\n\r\n$long\r\n\r\n- A bullet\r\n$nested\r\n\r\n[bump:minor] [deploy_summary]\r\n";
+        $this->assertGreaterThanOrEqual(200, strlen($long));
+        $sha = $this->merge('Fix the catalog', $description);
+        $this->assertStringNotContainsString($nested, $this->git('log', '-1', '--format=%B'));
+        $plan = $this->plan();
+
+        $this->assertReleases('1.5.0', $plan);
+        $this->assertSame("### Fixed\n\n$long\n\n- A bullet\n$nested\n", $plan['notes']);
+        $this->assertSame([$sha], $this->lookups());
+    }
+
+    /**
+     * A sentence naming a marker that the wrap leaves alone on a line of the
+     * merge commit counts nowhere: not on HEAD, in the dry run and on the
+     * merge alike, and not on an earlier merge since the last tag.
+     */
+    public function testAMarkerTheWrapLeavesAloneOnALineDoesNotCount(): void
+    {
+        $this->history('v1.4.2');
+        $this->commit('Fix a bug');
+        $description = "Fixes the catalog.\n\n" . $this->sentenceTheWrapSplits('[bump:none]');
+        $this->merge('Fix the catalog', $description);
+        $this->assertContains('[bump:none]', explode("\n", $this->git('log', '-1', '--format=%B')));
+
+        $this->assertReleases('1.4.3', $this->plan());
+        $event = $this->dir . '/event.json';
+        file_put_contents($event, json_encode(['pull_request' => ['title' => 'Fix the catalog', 'body' => $description]]));
+        $this->assertReleases('1.4.3', $this->plan(['DRY_RUN' => 'true', 'GITHUB_EVENT_NAME' => 'pull_request', 'GITHUB_EVENT_PATH' => $event]));
+
+        $this->history('v1.4.2');
+        $this->merge('Rework the cache', "Reworks the cache.\n\n" . $this->sentenceTheWrapSplits('[bump:major]'));
+        $this->commit('Fix a typo');
+        $this->assertReleases('1.4.3', $this->plan());
+    }
+
+    /**
+     * A description changed after the merge no longer equals the merge
+     * commit, so neither is the text merged as written: on HEAD the run fails
+     * before anything is published; an earlier merge since the last tag is
+     * read from its body.
+     */
+    public function testADescriptionEditedAfterTheMerge(): void
+    {
+        $this->history('v1.4.2');
+        $sha = $this->merge('Fix the catalog', "Fixes the catalog.\n\n[bump:minor] [deploy_summary]");
+        $this->describe($sha, "Fixes the catalogue.\n\n[bump:major] [deploy_summary]");
+        $plan = $this->plan();
+
+        $this->assertSame(1, $plan['exit'], $plan['output']);
+        $this->assertStringContainsString('::error::The description of pull request #7 was edited after the merge, so the text it merged is unknown: put the description back as it was merged and re-run', $plan['output']);
+        $this->assertArrayNotHasKey('release', $plan['outputs']);
+
+        $this->commit('Fix a typo');
+        $this->assertReleases('1.5.0', $this->plan());
+    }
+
+    /**
+     * A description changed in white space alone still equals the merge
+     * commit: it gives the notes, and a marker its edit put on a line of its
+     * own, which the merge commit holds in a sentence, does not count.
+     */
+    public function testADescriptionEditedInWhiteSpaceAloneGivesTheNotes(): void
+    {
+        $this->history('v1.4.2');
+        $sha = $this->merge('Fix the catalog', "Fixes the catalog without a [bump:major] at all.\n\n[deploy_summary]");
+        $this->describe($sha, "Fixes the catalog without a\n[bump:major]\nat all.\n\n[deploy_summary]");
+        $plan = $this->plan();
+
+        $this->assertReleases('1.4.3', $plan);
+        $this->assertSame("Fixes the catalog without a\n[bump:major]\nat all.\n", $plan['notes']);
+    }
+
+    /**
+     * A commit no pull request merged, a direct push included, and one whose
+     * listed pull request merged as another commit (a commit on its
+     * branch), are read as their body.
+     */
+    public function testACommitNoPullRequestMergedIsReadAsItsBody(): void
+    {
+        $this->history('v1.4.2');
+        $this->commit("Fix a bug\n\n[bump:minor]");
+        $this->assertReleases('1.5.0', $this->plan());
+
+        $sha = $this->commit("Work on a branch\n\n[bump:minor] [deploy_summary]");
+        $this->pulls($sha, [['number' => 3, 'merge_commit_sha' => str_repeat('f', 40), 'merged_at' => '2026-12-11T17:20:50Z', 'body' => "Another text.\n\n[version:9.0.0] [deploy_summary]"]]);
+        $plan = $this->plan();
+        $this->assertReleases('1.5.0', $plan);
+        $this->assertSame("- Work on a branch\n- Fix a bug\n", $plan['notes']);
+    }
+
+    /**
+     * A lookup GitHub answers with an error fails the run before anything is
+     * published, on HEAD and on an earlier commit alike.
+     */
+    public function testALookupThatFailsFailsTheRun(): void
+    {
+        $this->history('v1.4.2');
+        $sha = $this->commit("Feature\n\n[bump:minor]");
+        touch($this->dir . '/pulls/' . $sha . '.fail');
+        $plan = $this->plan();
+        $this->assertSame(1, $plan['exit'], $plan['output']);
+        $this->assertStringContainsString('::error::GitHub could not be asked which pull request merged ' . substr($sha, 0, 7), $plan['output']);
+        $this->assertArrayNotHasKey('release', $plan['outputs']);
+
+        $this->commit('Fix a typo');
+        $plan = $this->plan();
+        $this->assertSame(1, $plan['exit'], $plan['output']);
+        $this->assertArrayNotHasKey('release', $plan['outputs']);
+    }
+
+    /**
+     * A commit's text never holds a directive line its body lacks, so only a
+     * commit whose body holds one is looked up: a subject is read as it is,
+     * and a direct push whose subject is [bump:none] releases nothing.
+     */
+    public function testOnlyACommitWhoseBodyHoldsADirectiveLineIsLookedUp(): void
+    {
+        $this->history('v1.4.2');
+        $this->commit('Fix a bug');
+        $feature = $this->commit("Feature\n\n[bump:minor]");
+        $this->commit('[skip changelog]');
+        $this->commit('Merge');
+        $plan = $this->plan();
+
+        $this->assertReleases('1.5.0', $plan);
+        $this->assertSame([$feature], $this->lookups());
+
+        $this->commit('[bump:none]');
+        $plan = $this->plan();
+        $this->assertSame(['release' => 'false', 'notify' => 'false'], $plan['outputs'], $plan['output']);
+        $this->assertSame([], $this->lookups());
+    }
+
+    /**
+     * GitHub would split a directive line longer than 72 characters in the
+     * merge commit, so the release would never read it: the dry run fails.
+     * The line is counted in code points, its indentation included and its
+     * carriage return not.
+     *
+     * @dataProvider directiveLineLengthProvider
+     */
+    public function testADirectiveLineLongerThan72CharactersFailsTheDryRun(string $line, bool $fails): void
+    {
+        $this->history('v1.4.2');
+        $this->commit('Fix a bug');
+        $event = $this->dir . '/event.json';
+        file_put_contents($event, json_encode(['pull_request' => ['number' => 5, 'title' => 'Fix', 'body' => "Fixes it.\r\n\r\n$line\r\n"]]));
+        $plan = $this->plan(['DRY_RUN' => 'true', 'GITHUB_EVENT_NAME' => 'pull_request', 'GITHUB_EVENT_PATH' => $event]);
+
+        if (!$fails) {
+            $this->assertReleases('1.5.0', $plan);
+
+            return;
+        }
+        $this->assertSame(1, $plan['exit'], $plan['output']);
+        $this->assertStringContainsString('::error::A directive line of the description is longer than 72 characters', $plan['output']);
+        $this->assertArrayNotHasKey('release', $plan['outputs']);
+    }
+
+    public function directiveLineLengthProvider(): array
+    {
+        // [bump:minor] and a marker of $width code points, $indent spaces in.
+        $line = function (int $width, int $indent = 0, string $letter = 'x'): string {
+            return str_repeat(' ', $indent) . '[bump:minor] [' . str_repeat($letter, $width - $indent - 15) . ']';
+        };
+
+        return [
+            '72 characters' => [$line(72), false],
+            '73 characters' => [$line(73), true],
+            '72 code points in more bytes' => [$line(72, 0, 'é'), false],
+            '73 with its indentation' => [$line(73, 2), true],
+        ];
+    }
+
+    /**
+     * GitHub writes a merge commit's subject line as the pull request's
+     * title and its number, `<title> (#<number>)`, so a title made only of
+     * markers counts in neither the dry run nor the merge: both give a patch.
+     */
+    public function testATitleOfOnlyMarkersCountsInNeitherTheDryRunNorTheMerge(): void
+    {
+        $this->history('v1.4.2');
+        $this->commit('Fix a bug');
+        $event = $this->dir . '/event.json';
+        file_put_contents($event, json_encode(['pull_request' => ['number' => 5, 'title' => '[bump:none]', 'body' => 'Fixes it.']]));
+        $this->assertReleases('1.4.3', $this->plan(['DRY_RUN' => 'true', 'GITHUB_EVENT_NAME' => 'pull_request', 'GITHUB_EVENT_PATH' => $event]));
+
+        $this->merge('[bump:none]', 'Fixes it.', 5);
+        $this->assertReleases('1.4.3', $this->plan());
+    }
+
+    /**
+     * Every directive line counts, one inside a fenced code block too, as the
+     * deploy script reads it.
+     */
+    public function testAMarkerLineInsideAFencedCodeBlockCounts(): void
+    {
+        $this->history('v1.4.2');
+        $this->merge('Document the markers', "How to hold a release:\n\n```\n[bump:minor]\n```");
+
+        $this->assertReleases('1.5.0', $this->plan());
+    }
+
+    /**
+     * The controls: a reader that takes the merge commit as it is fails the
+     * wrap vectors, and one that takes the description without comparing it
+     * with the body fails the edited-description vector.
+     */
+    public function testReadersThatSkipThePullRequestOrTheComparisonFailTheVectors(): void
+    {
+        $asItIs = $this->scripts(['commit-text.sh' => ['[ -s "$dir/body.directives" ] || return 0' => 'return 0']]);
+        $unchecked = $this->scripts(['commit-text.sh' => ['if ! cmp -s "$dir/text.squeezed" "$dir/description.squeezed"; then' => 'if false; then']]);
+
+        $this->history('v1.4.2');
+        $this->merge('Fix the catalog', "Fixes the catalog.\n\n" . $this->sentenceTheWrapSplits('[bump:none]'));
+        $this->assertReleases('1.4.3', $this->plan());
+        $this->assertSame(['release' => 'false', 'notify' => 'false'], $this->plan([], $asItIs)['outputs']);
+
+        $this->history('v1.4.2');
+        $long = 'One line of the description runs on past the 72 columns GitHub wraps a merge commit at, and on.';
+        $this->merge('Fix the catalog', "$long\n\n[deploy_summary]");
+        $this->assertSame("$long\n", $this->plan()['notes']);
+        $this->assertNotSame("$long\n", $this->plan([], $asItIs)['notes']);
+
+        $this->history('v1.4.2');
+        $sha = $this->merge('Fix the catalog', "Fixes the catalog.\n\n[bump:minor]");
+        $this->describe($sha, "Fixes the catalogue.\n\n[bump:major]");
+        $this->assertSame(1, $this->plan()['exit']);
+        $this->assertSame('true', $this->plan([], $unchecked)['outputs']['release'] ?? null);
     }
 
     // ------------------------------------------------------------------
@@ -515,6 +781,28 @@ final class ReleasePlanTest extends TestCase
         $this->assertSame(0, $run['exit'], $run['output']);
         $this->assertSame(['api repos/langsys/langsys-php/releases/tags/v1.0.1'], $run['gh']);
         $this->assertStringContainsString('v1.0.1 already has its GitHub release', $run['output']);
+    }
+
+    /**
+     * On Packagist the tag is the version, so a re-run whose tag is below the
+     * highest version tag, which only a tag pushed by hand can call for,
+     * makes no GitHub release, which GitHub would mark the latest, and fails;
+     * with its release made, it makes nothing. Versions compare as numbers.
+     */
+    public function testAReRunBelowTheHighestVersionMakesNoRelease(): void
+    {
+        $run = $this->publish('404', 'ok', '1.0.1', 'v1.0.1', ['v1.0.1', 'v1.1.0']);
+        $this->assertSame(1, $run['exit'], $run['output']);
+        $this->assertStringContainsString('::error::v1.0.1 is below v1.1.0, the highest version, so no GitHub release is made for it', $run['output']);
+        $this->assertSame(['api repos/langsys/langsys-php/releases/tags/v1.0.1'], $run['gh']);
+
+        $run = $this->publish('found', 'ok', '1.0.1', 'v1.0.1', ['v1.0.1', 'v1.1.0']);
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertStringContainsString('v1.0.1 already has its GitHub release', $run['output']);
+
+        $run = $this->publish('404', 'ok', '1.0.10', 'v1.0.10', ['v1.0.9', 'v1.0.10']);
+        $this->assertSame(0, $run['exit'], $run['output']);
+        $this->assertCount(2, $run['gh']);
     }
 
     /**
@@ -647,7 +935,8 @@ final class ReleasePlanTest extends TestCase
         $plan = array_search('bash .github/scripts/release-plan.sh', $runs, true);
         $publish = array_search('bash .github/scripts/publish-release.sh', $runs, true);
 
-        $this->assertSame(['contents' => 'write'], $job['permissions'] ?? null);
+        $this->assertSame(['contents' => 'write', 'pull-requests' => 'read', 'actions' => 'read'], $job['permissions'] ?? null);
+        $this->assertSame(['GH_TOKEN' => '${{ github.token }}', 'NOTES_FILE' => '${{ runner.temp }}/release-notes.md'], $job['steps'][$plan]['env'] ?? null);
         $this->assertIsInt($plan);
         $this->assertGreaterThan($plan, $publish);
         $this->assertSame('plan', $job['steps'][$plan]['id'] ?? null);
@@ -685,7 +974,9 @@ final class ReleasePlanTest extends TestCase
 
     /**
      * The dry run is handed nothing secret and nothing of the description:
-     * the script reads it from the event file.
+     * the script reads it from the event file. Its token reads the
+     * repository and its pull requests, to read earlier merges as the
+     * release does.
      */
     public function testTheDryRunIsHandedNoSecret(): void
     {
@@ -693,9 +984,74 @@ final class ReleasePlanTest extends TestCase
         $step = $job['steps'][1];
 
         $this->assertSame('bash .github/scripts/release-plan.sh', $step['run'] ?? null);
-        $this->assertSame(['DRY_RUN', 'NOTES_FILE'], array_keys($step['env']));
+        $this->assertSame(['GH_TOKEN', 'DRY_RUN', 'NOTES_FILE'], array_keys($step['env']));
+        $this->assertSame('${{ github.token }}', $step['env']['GH_TOKEN']);
         $this->assertSame('true', $step['env']['DRY_RUN']);
-        $this->assertArrayNotHasKey('permissions', $job);
+        $this->assertSame(['contents' => 'read', 'pull-requests' => 'read'], $job['permissions'] ?? null);
+    }
+
+    /**
+     * Every job that reads a commit's text looks up its pull request, so it
+     * holds pull-requests: read: the plan's and the failure notice's.
+     */
+    public function testEveryJobThatLooksUpAPullRequestMayReadThem(): void
+    {
+        $jobs = $this->workflow('release.yml')['jobs'];
+        $readers = [];
+        foreach ($jobs as $name => $job) {
+            foreach ($job['steps'] ?? [] as $step) {
+                if (in_array($step['run'] ?? null, ['bash .github/scripts/release-plan.sh', 'bash .github/scripts/announce-release.sh'], true)) {
+                    $readers[] = $name;
+                    $this->assertSame('read', $job['permissions']['pull-requests'] ?? null, $name);
+                    $this->assertSame('${{ github.token }}', $step['env']['GH_TOKEN'] ?? null, $name);
+                }
+            }
+        }
+        $this->assertSame(['release', 'failure-notice', 'dry-run'], array_values(array_unique($readers)));
+    }
+
+    /**
+     * A called workflow's jobs get no permission its caller does not grant,
+     * and GitHub refuses the whole run at its start when one asks for more,
+     * which only a push to main would show: every permission a job of ci.yml
+     * asks for, its call in release.yml grants. The controls: a call that
+     * drops actions: read, and one granting nothing itself, which leaves the
+     * workflow's contents: read, each fall short.
+     */
+    public function testTheCallerGrantsEveryPermissionTheCalledWorkflowAsksFor(): void
+    {
+        $release = file_get_contents($this->root() . '/.github/workflows/release.yml');
+        $ci = $this->workflow('ci.yml');
+        $this->assertSame([], $this->beyondTheCall(WorkflowYaml::read($release), $ci));
+
+        $call = "    secrets: inherit\n    permissions:\n      contents: read\n      actions: read\n";
+        $this->assertSame(1, substr_count($release, $call));
+        foreach (["    secrets: inherit\n    permissions:\n      contents: read\n", "    secrets: inherit\n"] as $control) {
+            $this->assertSame(
+                ["ci.yml's announce-dry-run asks for actions: read"],
+                $this->beyondTheCall(WorkflowYaml::read(str_replace($call, $control, $release)), $ci)
+            );
+        }
+    }
+
+    /**
+     * What a job of ci.yml asks for beyond what release.yml's call of it
+     * grants: the call's own permissions, or else its workflow's.
+     */
+    private function beyondTheCall(array $release, array $ci): array
+    {
+        $levels = ['none' => 0, 'read' => 1, 'write' => 2];
+        $granted = $release['jobs']['ci']['permissions'] ?? $release['permissions'] ?? [];
+        $beyond = [];
+        foreach ($ci['jobs'] as $name => $job) {
+            foreach ($job['permissions'] ?? $ci['permissions'] ?? [] as $scope => $level) {
+                if ($levels[$level] > $levels[$granted[$scope] ?? 'none']) {
+                    $beyond[] = "ci.yml's $name asks for $scope: $level";
+                }
+            }
+        }
+
+        return $beyond;
     }
 
     /**
@@ -769,15 +1125,112 @@ final class ReleasePlanTest extends TestCase
         $this->git('add', '-A');
     }
 
-    /** Commit $message as written, a minute after the commit before it. */
+    /**
+     * Commit $message as written, a minute after the commit before it: a
+     * commit no pull request merged, as GitHub lists it.
+     */
     private function commit(string $message): string
     {
         $file = $this->dir . '/message';
         file_put_contents($file, $message);
         $this->clock += 60;
         $this->git('commit', '-q', '--allow-empty', '--cleanup=verbatim', '-F', $file);
+        $sha = $this->rev('HEAD');
+        $this->pulls($sha, []);
 
-        return $this->rev('HEAD');
+        return $sha;
+    }
+
+    /**
+     * Merge pull request #$number, whose description is $description, as
+     * GitHub merges it: the merge commit's body is the description wrapped
+     * at 72 columns, unless $body says otherwise. GitHub lists the pull
+     * request for the merge, and another whose branch holds the commit.
+     */
+    private function merge(string $title, string $description, int $number = 7, ?string $body = null): string
+    {
+        $sha = $this->commit("$title (#$number)\n\n" . ($body ?? $this->wrap($description)));
+        $this->pulls($sha, [
+            ['number' => $number + 1, 'merge_commit_sha' => str_repeat('e', 40), 'merged_at' => null, 'body' => "[version:9.0.0]"],
+            ['number' => $number, 'merge_commit_sha' => $sha, 'merged_at' => '2026-12-11T17:20:50Z', 'body' => $description],
+        ]);
+
+        return $sha;
+    }
+
+    /**
+     * A description as GitHub writes it into a merge commit: carriage
+     * returns gone, and every line longer than 72 columns broken at its
+     * spaces, the lines a break makes losing their indentation.
+     */
+    private function wrap(string $description): string
+    {
+        $lines = [];
+        foreach (explode("\n", str_replace("\r", '', $description)) as $line) {
+            $lines[] = mb_strlen($line) > 72 ? wordwrap($line, 72, "\n", false) : $line;
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /** Pull request #$number's description, changed after it merged $sha. */
+    private function describe(string $sha, string $description, int $number = 7): void
+    {
+        $this->pulls($sha, [['number' => $number, 'merge_commit_sha' => $sha, 'merged_at' => '2026-12-11T17:20:50Z', 'body' => $description]]);
+    }
+
+    /**
+     * A sentence naming $marker that GitHub's wrap leaves alone on a line:
+     * the words before it fill 70 columns, and a link longer than the
+     * rest of the line follows it.
+     */
+    private function sentenceTheWrapSplits(string $marker): string
+    {
+        $before = 'This merge names the marker only in a sentence, to explain it';
+        while (strlen($before) < 70) {
+            $before .= ' x';
+        }
+        $sentence = "$before $marker https://example.com/" . str_repeat('x', 60);
+        $this->assertContains($marker, explode("\n", $this->wrap($sentence)));
+
+        return $sentence;
+    }
+
+    /**
+     * A copy of the release scripts with $changes made, each [old => new] of
+     * a file found once: the path of its release-plan.sh.
+     */
+    private function scripts(array $changes): string
+    {
+        $copy = $this->dir . '/scripts-' . mt_rand();
+        mkdir($copy);
+        foreach (glob($this->root() . '/.github/scripts/*.sh') as $file) {
+            $text = file_get_contents($file);
+            foreach ($changes[basename($file)] ?? [] as $old => $new) {
+                $this->assertSame(1, substr_count($text, $old), basename($file) . ': ' . $old);
+                $text = str_replace($old, $new, $text);
+            }
+            file_put_contents($copy . '/' . basename($file), $text);
+        }
+
+        return $copy . '/release-plan.sh';
+    }
+
+    /** What GitHub lists as the pull requests holding $sha. */
+    private function pulls(string $sha, array $pulls): void
+    {
+        file_put_contents($this->dir . '/pulls/' . $sha . '.json', json_encode($pulls));
+    }
+
+    /** The lookups the last run made, by commit. */
+    private function lookups(): array
+    {
+        $log = $this->dir . '/gh.log';
+        $lines = is_file($log) ? file($log, FILE_IGNORE_NEW_LINES) : [];
+
+        return array_map(function ($line) {
+            return preg_match('#commits/([0-9a-f]{40})/pulls#', $line, $m) ? $m[1] : $line;
+        }, $lines);
     }
 
     private function tag(string $name): void
@@ -820,6 +1273,7 @@ final class ReleasePlanTest extends TestCase
         file_put_contents($event, json_encode(['ref' => 'refs/heads/main']));
         @unlink($this->dir . '/output');
         @unlink($this->dir . '/notes.md');
+        @unlink($this->dir . '/gh.log');
 
         $process = proc_open(
             ['bash', $script ?? $this->root() . '/.github/scripts/release-plan.sh'],
@@ -827,7 +1281,7 @@ final class ReleasePlanTest extends TestCase
             $pipes,
             $this->repo,
             $env + [
-                'PATH' => getenv('PATH'),
+                'PATH' => $this->dir . '/lookup:' . getenv('PATH'),
                 'HOME' => $this->dir,
                 'GIT_CONFIG_NOSYSTEM' => '1',
                 'TMPDIR' => $this->dir . '/tmp',
@@ -835,6 +1289,10 @@ final class ReleasePlanTest extends TestCase
                 'GITHUB_OUTPUT' => $this->dir . '/output',
                 'GITHUB_EVENT_NAME' => 'push',
                 'GITHUB_EVENT_PATH' => $event,
+                'GITHUB_REPOSITORY' => 'langsys/langsys-php',
+                'GH_TOKEN' => 'token',
+                'GH_LOG' => $this->dir . '/gh.log',
+                'PULLS_DIR' => $this->dir . '/pulls',
             ]
         );
         $output = stream_get_contents($pipes[1]);
@@ -868,13 +1326,19 @@ final class ReleasePlanTest extends TestCase
     }
 
     /**
-     * Run publish-release.sh for v1.0.1 against a stand-in gh: the release
-     * read answers 'found', '404' or 'fail', and making one 'ok' or 'fail'.
+     * Run publish-release.sh for v1.0.1 against a stand-in gh, in a checkout
+     * holding $tags: the release read answers 'found', '404' or 'fail', and
+     * making one 'ok' or 'fail'.
      *
      * @return array{exit: int, output: string, gh: string[]}
      */
-    private function publish(string $read, string $create = 'ok', string $version = '1.0.1', string $tag = 'v1.0.1'): array
+    private function publish(string $read, string $create = 'ok', string $version = '1.0.1', string $tag = 'v1.0.1', array $tags = ['v1.0.0']): array
     {
+        $this->history(null);
+        foreach ($tags as $name) {
+            $this->commit("Release $name");
+            $this->tag($name);
+        }
         mkdir($this->dir . '/bin');
         file_put_contents($this->dir . '/bin/gh', implode("\n", [
             '#!/bin/sh',
@@ -895,10 +1359,11 @@ final class ReleasePlanTest extends TestCase
             ['bash', $this->root() . '/.github/scripts/publish-release.sh'],
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]],
             $pipes,
-            $this->dir,
+            $this->repo,
             [
                 'PATH' => $this->dir . '/bin:' . getenv('PATH'),
                 'HOME' => $this->dir,
+                'GIT_CONFIG_NOSYSTEM' => '1',
                 'TMPDIR' => $this->dir . '/tmp',
                 'GH_LOG' => $this->dir . '/gh.log',
                 'READ' => $read,

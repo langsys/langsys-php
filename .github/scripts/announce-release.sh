@@ -13,7 +13,10 @@
 #                    ("false")
 #   NOTICE           "failure" for the failure notice, which also reads
 #                    VERSION (once the run has one), GITHUB_RUN_ID and
-#                    GITHUB_RUN_ATTEMPT, and HEAD's markers from git
+#                    GITHUB_RUN_ATTEMPT, and HEAD's markers, as the release
+#                    reads them (commit-text.sh)
+#   GITHUB_RUN_ID    the run, whose start gives the post's Duration line; with
+#                    none, outside GitHub, the line is left out
 #   MATTERMOST_BASE_URL, MATTERMOST_BOT_TOKEN, MATTERMOST_BOT_CHANNEL_ID
 #                    for a real run: the server's API root (ending in
 #                    /api/v4), the bot's token and the channel; never printed
@@ -38,6 +41,7 @@
 set -u -o pipefail
 umask 077
 DRY_RUN=${DRY_RUN:-false}
+. "${BASH_SOURCE[0]%/*}/commit-text.sh"
 
 # The three secrets stay in this shell's own variables: no program it runs
 # inherits them, and none is handed one as an argument, which the process
@@ -121,13 +125,27 @@ deliver() {
     fi
 }
 
+# The whole seconds from the run's start to now, read with actions: read, or
+# nothing: outside GitHub there is no run to read, and a read that fails
+# leaves the post's Duration line out.
+duration() {
+    local started seconds
+    case "${GITHUB_RUN_ID:-}" in '' | *[!0-9]*) return 0 ;; esac
+    started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at 2> /dev/null) || return 0
+    seconds=$(jq -n -r --arg started "$started" '[now - ($started | fromdateiso8601), 0] | max | floor' 2> /dev/null) || return 0
+    case "$seconds" in '' | *[!0-9]*) return 0 ;; esac
+    printf '%s' "$seconds"
+}
+
 # A failed release run reports its failure whatever HEAD's markers say, except
 # on a merge carrying [bump:none] without a [version:X.Y.Z], which releases
-# nothing.
+# nothing. HEAD's markers are read as the release reads them; where it would
+# fail, a lookup GitHub does not answer or a description edited after the
+# merge, they are read from the body, as the merge holds them.
 if [ "${NOTICE:-}" = "failure" ]; then
     [ -n "${GITHUB_RUN_ID:-}" ] || fail "GITHUB_RUN_ID is not set"
-    git log -1 --format=%B HEAD 2> /dev/null | tr -d '\r' \
-        | grep -E '^[[:space:]]*(\[[^][]*\][[:space:]]*)+$' | grep -oE '\[[^][]*\]' > "$work/markers"
+    read_commit HEAD "$work/head" 2> /dev/null
+    markers < "$work/head/directives" > "$work/markers"
     if grep -qxF '[bump:none]' "$work/markers" && ! grep -qE '^\[version:' "$work/markers"; then
         echo "HEAD carries [bump:none]: the run releases nothing, so no failure is reported"
         exit 0
@@ -136,9 +154,17 @@ if [ "${NOTICE:-}" = "failure" ]; then
     run="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
     job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs" --paginate \
         --jq '[.jobs[] | select(.conclusion == "failure") | .name][0] // empty' 2> /dev/null | head -n 1)
-    jq -n -c --arg package "$PACKAGE" --arg version "${VERSION:-}" --arg run "$run" --arg job "${job:-the release run}" \
-        '{message: ("**\($package)" + (if $version == "" then "" else " \($version)" end) + "** release failed"
-            + "\n[Run](\($run)) · failed in \($job)")}' > "$work/payload.json" && [ -s "$work/payload.json" ] \
+    # The Langsys API's deploy notice's failure layout: before the run has its
+    # version, the heading names none and the Version line is left out.
+    jq -n -c --arg package "$PACKAGE" --arg version "${VERSION:-}" --arg id "$GITHUB_RUN_ID" --arg run "$run" \
+        --arg job "${job:-the release run}" --arg duration "$(duration)" '
+        {message: (
+            "##### \($package) - :rotating_light: Release" + (if $version == "" then "" else " v\($version)" end) + " failed"
+            + (if $version == "" then "" else "\n`Version` \($version)" end)
+            + "\n`Failed at` \($job)"
+            + "\n`Run` [\($id)](\($run))"
+            + (if $duration == "" then "" else "\n`Duration` \($duration)s" end)
+        )}' > "$work/payload.json" && [ -s "$work/payload.json" ] \
         || fail "The failure notice could not be built"
     deliver "Reported the failed release of $PACKAGE in Langsys Logs" "The failed release of $PACKAGE could not be reported in Langsys Logs"
     exit 0
@@ -190,21 +216,23 @@ fi
 jq --arg tag "$TAG" '{release: (. + {tag_name: $tag})}' "$work/found.json" > "$work/release.json" \
     || fail "The release of $TAG could not be read"
 
-# jq builds the whole message from the file, so nothing in the notes can break
-# the JSON or the shell. Every step over the whole notes is linear, since they
-# can hold 125,000 characters; jq's regular expressions see only the cut. The
-# notes:
-# - lose carriage returns and trailing white space, and when empty leave the
-#   post ending at the links;
-# - come last, after the links, as the Langsys API's deploy notice puts its
-#   changes after its facts: a code block or a list the cut leaves open runs
-#   to the end of the post and holds only notes, so nothing is added to
-#   close it;
+# The message is laid out as the Langsys API's deploy notice is, so every
+# post in the channel reads the same way: a heading with the package, an icon
+# and the outcome, the facts as lines of a code-formatted label and its value,
+# then the changes. jq builds the whole message from the file, so nothing in
+# the notes can break the JSON or the shell. Every step over the whole notes is
+# linear, since they can hold 125,000 characters; jq's regular expressions see
+# only the cut. The notes:
+# - lose carriage returns and trailing white space, and when empty leave out
+#   the blank line and the Changes line, so the post ends at its last fact;
+# - come last, after the facts and their links, as the deploy notice puts its
+#   changes: a code block or a list the cut leaves open runs to the end of
+#   the post and holds only notes, so nothing is added to close it;
 # - are cut at 3,000 code points, ending in an ellipsis;
 # - have a zero-width space after every @ followed by all, channel or here,
 #   in any letter case and written with character references or not, so the
 #   post notifies no one however Mattermost splits the word.
-jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" '
+jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" --arg duration "$(duration)" '
     def without_trailing_space:
         explode as $c
         | (first(range($c | length - 1; -1; -1) | select($c[.] | IN(9, 10, 11, 12, 13, 32) | not)) // -1) as $last
@@ -219,13 +247,16 @@ jq -c --arg package "$PACKAGE" --arg repo "$GITHUB_REPOSITORY" '
     def word: explode | map([.] | implode | letter) | add;
     def quiet_mentions: gsub("(?<at>@|\("@" | references)|&commat;)(?<w>\(["all", "channel", "here"] | map(word) | join("|")))"; "\(.at)\u200b\(.w)"; "i");
     .release.tag_name as $tag
+    | ($tag | ltrimstr("v")) as $version
     | (.release.body // "" | split("\r") | join("") | without_trailing_space) as $notes
     | (if ($notes | length) > 3000 then $notes[0:3000] + "…" else $notes end | quiet_mentions) as $notes
     | {message: (
-        "**\($package) \($tag | ltrimstr("v"))** released"
-        + "\n[Packagist](https://packagist.org/packages/\($package)#\($tag))"
-        + " · [Release notes](https://github.com/\($repo)/releases/tag/\($tag))"
-        + (if $notes == "" then "" else "\n\n" + $notes end)
+        "##### \($package) - :rocket: Release v\($version) successful"
+        + "\n`Version` \($version)"
+        + "\n`Registry` [Packagist](https://packagist.org/packages/\($package)#\($tag))"
+        + "\n`Release notes` [GitHub](https://github.com/\($repo)/releases/tag/\($tag))"
+        + (if $duration == "" then "" else "\n`Duration` \($duration)s" end)
+        + (if $notes == "" then "" else "\n\n**Changes:**\n" + $notes end)
     )}' "$work/release.json" > "$work/payload.json" && [ -s "$work/payload.json" ] \
     || fail "The message for $PACKAGE $TAG could not be built"
 
