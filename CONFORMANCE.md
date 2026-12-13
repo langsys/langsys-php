@@ -466,7 +466,8 @@ written as given, an offset still computes `#`, and `{n, number}` writes text as
 says once per phrase to pass a number (`InterpolatorTest::testTextAPluralCountsOnIsWrittenAsGiven`,
 the JavaScript core's cases). One difference: JavaScript's `Number()` reads more text as a number
 than PHP's `is_numeric()`: hex, binary and octal (`'0x1A'`, `'0b11'`, `'0o7'`), and a number beside
-Unicode white space such as a no-break space. PHP reads those as text and takes `other`.
+Unicode white space such as a no-break space. PHP reads those as text and takes `other`. Both trim
+the same ASCII white space, and neither trims a NUL.
 
 No version has been released on a merge yet (REL-2), so Packagist has not yet been seen picking up a
 tag that the release run pushes with the workflow's own token. The first such release shows it:

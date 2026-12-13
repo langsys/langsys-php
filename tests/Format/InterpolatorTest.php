@@ -1742,7 +1742,33 @@ class InterpolatorTest extends TestCase
             'number given a numeric string'  => ['{n, number} downloads', ['n' => '2000'], 'en', '2,000 downloads'],
             'beside a missing argument'      => ['{who} has {n, plural, one {# download} other {# downloads}}', ['n' => '5k'], 'en', '{who} has 5k downloads'],
             'with plain numbers'             => [$downloads, ['n' => '5k'], 'en', '5k downloads', true],
+            'a NUL after a number is text'   => [$downloads, ['n' => "1\0"], 'en', "1\0 downloads"],
+            'a form feed after a number'     => [$downloads, ['n' => "1\f"], 'en', "1\f download"],
+            'beside a # printing zero'       => ['{n, plural, one {# a} other {# b}} {z, plural, other {#}}', ['n' => 'abc', 'z' => '0'], 'en', 'abc b 0'],
+            'beside a plain-digit zero'      => ['{n, plural, one {# a} other {# b}} {z, number}', ['n' => 'abc', 'z' => 0], 'en', 'abc b 0', true],
         ];
+    }
+
+    /**
+     * The argument a text plural counts on is never shared with a `#` or a
+     * number printing "0", which intl would refuse as one argument of two types.
+     */
+    public function testATextPluralsCountIsNeverSharedWithAZeroPrintedBesideIt()
+    {
+        $this->requireIntl();
+
+        $logger = new RecordingLogger();
+        $interpolator = new Interpolator($logger);
+        $pattern = "'{'{n, plural, one {# a} other {# b}}'}' {z, plural, other {#}}";
+
+        // Positive control: the same pattern with a number counts and formats.
+        $this->assertSame('{2 b} 0', $interpolator->interpolate($pattern, ['n' => 2, 'z' => '0'], 'en'));
+        $this->assertSame('{abc b} 0', $interpolator->interpolate($pattern, ['n' => 'abc', 'z' => '0'], 'en'));
+        $this->assertSame('{abc b} 0', $interpolator->interpolate($pattern, ['n' => 'abc', 'z' => 0], 'en', true), 'with plain numbers');
+        $warnings = array_filter($logger->records, function ($record) {
+            return $record[0] !== 'debug';
+        });
+        $this->assertSame([], array_values($warnings), 'intl formatted it: no formatter failure');
     }
 
     /**

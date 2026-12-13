@@ -694,7 +694,13 @@ class Interpolator
                     // nothing: intl takes the branch in the pattern's own
                     // quoting, where splicing its text out would not.
                     $this->uncounted[$name] = true;
-                    $count = substr($this->plainArgument('0', $prefix, $plain), 1, -1);
+
+                    // An argument of its own, never shared: plainArgument()
+                    // reuses one by value, and a `#` or number printing "0"
+                    // under the same name as this plural fails in intl. An int
+                    // never matches the text plainArgument() stores.
+                    $count = $prefix . count($plain);
+                    $plain[$count] = 0;
 
                     return '{' . $count . ', ' . $type . ', other {' . $other . '}}';
                 }
@@ -742,7 +748,9 @@ class Interpolator
      */
     protected function isCountText($value)
     {
-        $trimmed = trim($value);
+        // JavaScript's trim() takes white space, never a NUL as PHP's does;
+        // \f too, which PHP 7.4's is_numeric() would refuse after a number.
+        $trimmed = trim($value, " \t\n\r\x0B\x0C");
 
         return $trimmed !== '' && is_numeric($trimmed) && is_finite((float) $trimmed);
     }
