@@ -428,7 +428,7 @@ class Interpolator
      * @param string $text
      * @param array $params
      * @param string $prefix
-     * @param array $plain Filled with argument name => plain digits
+     * @param array $plain Filled with argument name => its value: plain digits or text, or the int 0 a text plural counts on
      * @param bool $numbers Print numbers as plain digits too; text a plural
      *                      counts on is written as given either way
      * @return string
