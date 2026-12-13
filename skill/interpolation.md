@@ -18,7 +18,7 @@ The phrase registers with its placeholders, `Hello, {name}!`, once. `{name}` is 
 |---|---|
 | A key you don't pass, or pass as `null` | Left as written, `{name}`, so missing data stays visible |
 | `{ name }` | Whitespace inside the braces is ignored |
-| A string | As given: the way to opt out of number formatting, for ids, codes and versions |
+| A string | As given: the way to opt out of number formatting, for ids, codes and versions. Pass a count as a number, though: see below |
 | An int or float | Formatted for the locale: `1234.5` is `1.234,5` in `de-de` |
 | A bool | `true` or `false` |
 | An enum | A backed enum by its value, a plain enum by its name |
@@ -58,6 +58,7 @@ $client->translate('{name} replied', null, 'Inbox', null, ['name' => $user->name
 A translation in ICU syntax renders with the locale's CLDR rules.
 
 - `#` in a plural branch is the number; in a `select` branch it is text.
+- **Pass a count as a number.** Langsys can make a plural of any phrase with a placeholder after your app ships, in any language. Text given to a plural is written as given: text with no number in it (`'300.4M'`, `'1,234.5'`, `''`) takes the `other` form, and a numeric string (`'1234'`) selects on its number but prints ungrouped. Only a number gets the locale's form and grouping. In debug logging the SDK says so once per phrase.
 - A `{d}` holding a date renders as a date in a phrase with ICU in it too.
 - A missing `{v, number}`, `{d, date}` or `{t, time}` value shows as `{v}`, `{d}` or `{t}`.
 - Malformed ICU renders by simple substitution instead of throwing.

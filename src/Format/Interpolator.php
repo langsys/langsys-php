@@ -119,6 +119,26 @@ class Interpolator
     protected $warnedFormatterFailures = [];
 
     /**
+     * Plural arguments the render in progress found given text with no number
+     * in it, keyed by name.
+     *
+     * @var array
+     */
+    protected $uncounted = [];
+
+    /**
+     * @var array Locale+template pairs whose uncounted plural was noted.
+     */
+    protected $notedUncounted = [];
+
+    /**
+     * Whether the pattern walk in progress prints numbers as plain digits.
+     *
+     * @var bool
+     */
+    protected $walkNumbers = true;
+
+    /**
      * Whether the render in progress prints numbers as plain digits (MIG-4).
      *
      * @var bool
@@ -334,10 +354,20 @@ class Interpolator
 
         // MIG-4: with plain numbers, `#` and `{n, number}` become arguments of
         // their own holding the number as text, which intl writes as it is.
-        if ($this->plainNumbers) {
+        //
+        // Text a plural counts on is written as given, plain numbers or not:
+        // intl reads a string by its leading digits, so `'300.4M'` printed
+        // "300,4" and `'1,234.5'` selected `one`, with no error to notice.
+        // Langsys can make a plural of any phrase with a placeholder after an
+        // app ships, so a string the app passed through untouched meets one.
+        // Text with no number in it takes the `other` form; a numeric string
+        // selects on its number. Either way `#` writes the string as given.
+        if ($this->plainNumbers || $this->hasTextValue($params)) {
             $plain = [];
-            $text = $this->plainNumberPattern($text, $params, $this->plainArgumentPrefix($text, $params), $plain);
+            $this->uncounted = [];
+            $text = $this->plainNumberPattern($text, $params, $this->plainArgumentPrefix($text, $params), $plain, $this->plainNumbers);
             $icuParams += $plain;
+            $this->noteUncounted($template !== null ? $template : $text, $icuLocale);
         }
 
         // intl can THROW rather than return a falsy value: MessageFormatter
@@ -395,13 +425,22 @@ class Interpolator
      * @param array $params
      * @param string $prefix
      * @param array $plain Filled with argument name => plain digits
+     * @param bool $numbers Print numbers as plain digits too; text a plural
+     *                      counts on is written as given either way
      * @return string
      */
-    protected function plainNumberPattern($text, array $params, $prefix, array &$plain)
+    protected function plainNumberPattern($text, array $params, $prefix, array &$plain, $numbers = true)
     {
         $found = [];
         $i = 0;
-        $out = $this->plainNumberMessage($text, $i, $params, $prefix, $found, null, 0, 0, false);
+        $previous = $this->walkNumbers;
+        $this->walkNumbers = (bool) $numbers;
+
+        try {
+            $out = $this->plainNumberMessage($text, $i, $params, $prefix, $found, null, 0, 0, false);
+        } finally {
+            $this->walkNumbers = $previous;
+        }
 
         if ($out === null) {
             return $text;
@@ -485,9 +524,17 @@ class Interpolator
 
             if ($char === '#' && $plural !== null) {
                 $value = array_key_exists($plural, $params) ? $this->toIcuValue($params[$plural]) : null;
-                $out .= $this->isPlainNumber($value)
-                    ? $this->plainArgument($offset ? $this->trimNumber($value) - $offset : $value, $prefix, $plain)
-                    : $char;
+
+                // Text is written as given; an offset computes `#` from a
+                // numeric string, as it does from a number.
+                if (is_string($value) && (!$offset || !$this->isCountText($value))) {
+                    $out .= $this->plainArgument($value, $prefix, $plain);
+                } elseif ($this->walkNumbers && $this->isPlainNumber($value)) {
+                    $out .= $this->plainArgument($offset ? $this->trimNumber($value) - $offset : $value, $prefix, $plain);
+                } else {
+                    $out .= $char;
+                }
+
                 $i++;
                 continue;
             }
@@ -554,7 +601,11 @@ class Interpolator
         if ($text[$typeEnd] === '}') {
             $i = $typeEnd + 1;
 
-            return $type === 'number' && $this->isPlainNumber($value)
+            if ($type === 'number' && is_string($value) && !$this->isCountText($value)) {
+                return $this->plainArgument($value, $prefix, $plain);
+            }
+
+            return $type === 'number' && $this->walkNumbers && $this->isPlainNumber($value)
                 ? $this->plainArgument($value, $prefix, $plain)
                 : substr($text, $start, $i - $start);
         }
@@ -599,7 +650,10 @@ class Interpolator
                     if ($nested === 0) {
                         $i = $k + 1;
 
-                        return substr($text, $start, $i - $start);
+                        // Text in `{n, number, integer}` is written as given.
+                        return $type === 'number' && is_string($value) && !$this->isCountText($value)
+                            ? $this->plainArgument($value, $prefix, $plain)
+                            : substr($text, $start, $i - $start);
                     }
 
                     $nested--;
@@ -612,6 +666,10 @@ class Interpolator
         }
 
         $plural = $type === 'select' ? null : $name;
+
+        // Text with no number in it is counted by no form but `other`.
+        $uncounted = $plural !== null && is_string($value) && !$this->isCountText($value);
+        $other = null;
         $offset = $plural !== null && preg_match('/\G' . self::ICU_SPACE . '*offset:' . self::ICU_SPACE . '*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/', $text, $match, 0, $k) ? $match[1] + 0 : 0;
         $out = substr($text, $start, $k - $start);
 
@@ -627,14 +685,30 @@ class Interpolator
             if ($text[$k] === '}') {
                 $i = $k + 1;
 
+                if ($uncounted && $other !== null) {
+                    // Only `other`, under an argument of its own that counts
+                    // nothing: intl takes the branch in the pattern's own
+                    // quoting, where splicing its text out would not.
+                    $this->uncounted[$name] = true;
+                    $count = substr($this->plainArgument('0', $prefix, $plain), 1, -1);
+
+                    return '{' . $count . ', ' . $type . ', other {' . $other . '}}';
+                }
+
                 return $out . '}';
             }
 
+            $keyword = $this->trimIcuSpace(substr($text, $k - $selector, $selector));
+            $keyword = preg_replace('/^.*' . self::ICU_SPACE . '/s', '', $keyword);
             $k++;
             $branch = $this->plainNumberMessage($text, $k, $params, $prefix, $plain, $plural, $offset, $depth + 1, false);
 
             if ($branch === null) {
                 return null;
+            }
+
+            if ($keyword === 'other') {
+                $other = $branch;
             }
 
             $out .= '{' . $branch . '}';
@@ -652,6 +726,68 @@ class Interpolator
     protected function isPlainNumber($value)
     {
         return is_int($value) || is_float($value) || (is_string($value) && is_numeric($this->trimNumber($value)));
+    }
+
+    /**
+     * Whether text a plural counts on reads as a finite number, as the
+     * JavaScript SDKs read it: `'1'`, `'1.0'`, `' 1234 '`, never `''`,
+     * `'300.4M'` or `'1,234.5'`.
+     *
+     * @param string $value
+     * @return bool
+     */
+    protected function isCountText($value)
+    {
+        $trimmed = trim($value);
+
+        return $trimmed !== '' && is_numeric($trimmed) && is_finite((float) $trimmed);
+    }
+
+    /**
+     * Whether any value is text, as a plural may be given to count on.
+     *
+     * @param array $params
+     * @return bool
+     */
+    protected function hasTextValue(array $params)
+    {
+        foreach ($params as $value) {
+            if (is_string($this->toIcuValue($value))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Say once per template and locale, at debug level, that a plural was
+     * given text with no number in it: the developer should pass a number.
+     *
+     * @param string $template
+     * @param string $locale
+     * @return void
+     */
+    protected function noteUncounted($template, $locale)
+    {
+        if ($this->uncounted === []) {
+            return;
+        }
+
+        $key = $locale . "\0" . $template;
+
+        if (isset($this->notedUncounted[$key])) {
+            return;
+        }
+
+        $this->notedUncounted[$key] = true;
+        $names = array_map('strval', array_keys($this->uncounted));
+
+        $this->log('debug', 'A plural was given text with no number in it, so its "other" form was used and the text written as given. Langsys can make a plural of any phrase with a placeholder, in any language, so pass a count as a number.', [
+            'phrase' => $template,
+            'locale' => $locale,
+            'arguments' => $names,
+        ]);
     }
 
     /**
