@@ -464,8 +464,9 @@ Text given to a plural follows no spec rule yet; it matches langsys-js-typescrip
 no number in it takes `other` and is written as given, a numeric string selects on its number and is
 written as given, an offset still computes `#`, and `{n, number}` writes text as given; a debug notice
 says once per phrase to pass a number (`InterpolatorTest::testTextAPluralCountsOnIsWrittenAsGiven`,
-the JavaScript core's cases). One difference: JavaScript reads a hex string such as `'0x1A'` as a
-number, and PHP reads it as text.
+the JavaScript core's cases). One difference: JavaScript's `Number()` reads more text as a number
+than PHP's `is_numeric()`: hex, binary and octal (`'0x1A'`, `'0b11'`, `'0o7'`), and a number beside
+Unicode white space such as a no-break space. PHP reads those as text and takes `other`.
 
 No version has been released on a merge yet (REL-2), so Packagist has not yet been seen picking up a
 tag that the release run pushes with the workflow's own token. The first such release shows it:

@@ -333,6 +333,10 @@ class Interpolator
 
         $icuLocale = $this->resolveLocale($locale);
 
+        // The phrase as written, for every notice: the walk below rewrites
+        // $text into a pattern that is in no catalog or source file.
+        $phrase = $template !== null ? $template : $text;
+
         // MessageFormatter wants scalars/timestamps; DateTime is not accepted.
         // A date or number in a plain `{d}` / `{n}` is written as the simple
         // path writes it: intl would print a date's timestamp, and PHP's
@@ -367,7 +371,7 @@ class Interpolator
             $this->uncounted = [];
             $text = $this->plainNumberPattern($text, $params, $this->plainArgumentPrefix($text, $params), $plain, $this->plainNumbers);
             $icuParams += $plain;
-            $this->noteUncounted($template !== null ? $template : $text, $icuLocale);
+            $this->noteUncounted($phrase, $icuLocale);
         }
 
         // intl can THROW rather than return a falsy value: MessageFormatter
@@ -382,7 +386,7 @@ class Interpolator
             // create() returns null on some versions and false on others.
             if (!$formatter) {
                 $this->log('warning', 'ICU pattern could not be parsed; falling back to simple interpolation', [
-                    'phrase' => $template !== null ? $template : $text,
+                    'phrase' => $phrase,
                     'locale' => $icuLocale,
                     'intl_error' => intl_get_error_message(),
                 ]);
@@ -392,19 +396,19 @@ class Interpolator
             $result = @$formatter->format($icuParams);
 
             if ($result === false) {
-                $this->warnFormatterFailure($template !== null ? $template : $text, $icuLocale, $formatter->getErrorMessage());
+                $this->warnFormatterFailure($phrase, $icuLocale, $formatter->getErrorMessage());
                 return false;
             }
 
             return $result;
         } catch (\Throwable $e) {
             if ($formatter) {
-                $this->warnFormatterFailure($template !== null ? $template : $text, $icuLocale, $e->getMessage());
+                $this->warnFormatterFailure($phrase, $icuLocale, $e->getMessage());
                 return false;
             }
 
             $this->log('warning', 'ICU pattern could not be parsed; falling back to simple interpolation', [
-                'phrase' => $template !== null ? $template : $text,
+                'phrase' => $phrase,
                 'locale' => $icuLocale,
                 'exception' => $e->getMessage(),
             ]);

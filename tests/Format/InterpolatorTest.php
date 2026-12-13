@@ -1766,6 +1766,11 @@ class InterpolatorTest extends TestCase
         $this->assertSame('debug', $level);
         $this->assertSame(['n'], $context['arguments']);
         $this->assertStringContainsString('as a number', $message);
+        $this->assertSame($template, $context['phrase'], 'the phrase as written, not the rewritten pattern');
+
+        // Phrases whose rewrite looks alike are noted each on their own.
+        $interpolator->interpolate('{n, plural, =1 {# subscriber} other {# subscribers}}', ['n' => '12k'], 'en');
+        $this->assertCount(2, $logger->records, 'another phrase, its own notice');
 
         $quiet = new RecordingLogger();
         $other = new Interpolator($quiet);
