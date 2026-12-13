@@ -611,7 +611,7 @@ paragraph.
 | Unknown key | Left **verbatim** (`{name}` stays `{name}`) — missing data stays visible |
 | Key present but `null` | Also left verbatim |
 | `{ name }` | Whitespace tolerated |
-| String value | Passed through untouched — the **opt-out** from number formatting (IDs, codes) |
+| String value | Passed through untouched — the **opt-out** from number formatting (IDs, codes). Given to a plural, text with no number in it takes `other` and a numeric string selects on its number, both written as given: pass a count as a number |
 | Int / float | Formatted for the locale (`1234.5` → `1.234,5` in de-DE) |
 | Bool | `"true"` / `"false"` |
 | Enum | A backed enum by its value, a plain enum by its name |

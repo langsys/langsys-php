@@ -1670,7 +1670,7 @@ class InterpolatorTest extends TestCase
         $this->assertSame('1233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us', true));
         $this->assertSame('1233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234 '], 'en-us', true), 'with a space after it');
         $this->assertSame('1,233 others', $this->interpolator->interpolate('{n, plural, offset:1 =1 {just you} other {# others}}', ['n' => '1234'], 'en-us'), 'the control');
-        $this->assertSame('0 items', $this->interpolator->interpolate('{count, plural, other {# items}}', ['count' => 'many'], 'en-us', true), 'text that is no number is intl\'s to print');
+        $this->assertSame('many items', $this->interpolator->interpolate('{count, plural, other {# items}}', ['count' => 'many'], 'en-us', true), 'text that is no number is written as given');
     }
 
     public function testWithoutPlainNumbersTheSameCallsAreGroupedForTheLocale(): void
@@ -1682,4 +1682,126 @@ class InterpolatorTest extends TestCase
         $this->assertSame('12,345 pts', $this->interpolator->interpolate('{n, number} pts', ['n' => 12345], 'en-us'));
     }
 
+    // =========================================================================
+    // Text a plural counts on is written as given (langsys-js-typescript 1.7.9)
+    // =========================================================================
+
+    /**
+     * Langsys can make a plural of any phrase with a placeholder after an app
+     * ships, and a string passes through untouched, so text meets a plural.
+     * intl read it by its leading digits - '300.4M' printed "300,4", '1,234.5'
+     * selected `one` - with no error to notice. Text with no number in it takes
+     * `other`; a numeric string selects on its number; `#` writes it as given.
+     * The cases are the JavaScript core's, so both SDKs answer them alike.
+     *
+     * @dataProvider textCountProvider
+     */
+    public function testTextAPluralCountsOnIsWrittenAsGiven($template, array $params, $locale, $expected, $plainNumbers = false)
+    {
+        $this->requireIntl();
+
+        // Positive control: a number still selects and formats for the locale.
+        $this->assertSame('1,234 downloads', $this->interpolator->interpolate('{n, plural, one {# download} other {# downloads}}', ['n' => 1234], 'en'));
+        $this->assertSame($expected, $this->interpolator->interpolate($template, $params, $locale, $plainNumbers));
+    }
+
+    public function textCountProvider()
+    {
+        $downloads = '{n, plural, one {# download} other {# downloads}}';
+        $nested = '{n, plural, one {# mod, {m, plural, one {# file} other {# files}}} other {# mods, {m, plural, one {# file} other {# files}}}}';
+        $others = '{n, plural, offset:1 =1 {just you} other {you and # others}}';
+        $german = '{n, plural, one {# Download} other {# Downloads}}';
+
+        return [
+            'text takes other'               => [$downloads, ['n' => '300.4M'], 'en', '300.4M downloads'],
+            'text in Spanish'                => ['{n, plural, one {# descarga} other {# descargas}}', ['n' => '2k'], 'es', '2k descargas'],
+            'text in Russian'                => ['{n, plural, one {# товар} few {# товара} many {# товаров} other {# товара}}', ['n' => '1,2 тыс.'], 'ru', '1,2 тыс. товара'],
+            'grouped en text in de-DE'       => [$german, ['n' => '1,234.5'], 'de-DE', '1,234.5 Downloads'],
+            'grouped de text in de-DE'       => [$german, ['n' => '1.234,5'], 'de-DE', '1.234,5 Downloads'],
+            'empty text is no zero'          => [$downloads, ['n' => ''], 'en', ' downloads'],
+            'blank text is no zero'          => ['{n, plural, =0 {none} other {# downloads}}', ['n' => ' '], 'en', '  downloads'],
+            'numeric string selects one'     => [$downloads, ['n' => '1'], 'en', '1 download'],
+            'numeric string, ungrouped'      => [$downloads, ['n' => '1234'], 'en', '1234 downloads'],
+            'numeric string, exact match'    => ['{n, plural, =0 {none} other {# downloads}}', ['n' => '0'], 'en', 'none'],
+            'numeric string, space after'    => [$downloads, ['n' => '1 '], 'en', '1  download'],
+            'offset computes from a numeric' => [$others, ['n' => '3'], 'en', 'you and 2 others'],
+            'offset with text'               => [$others, ['n' => 'many'], 'en', 'you and many others'],
+            'a boolean'                      => [$downloads, ['n' => true], 'en', 'true downloads'],
+            'nested plural, outer text'      => [$nested, ['n' => '5k', 'm' => 3], 'en', '5k mods, 3 files'],
+            'nested plural, inner text'      => [$nested, ['n' => 2, 'm' => '1.2k'], 'en', '2 mods, 1.2k files'],
+            'in a select branch'             => ['{g, select, female {Sie hat {n, plural, one {# Datei} other {# Dateien}}} other {Er hat {n, plural, one {# Datei} other {# Dateien}}}}', ['g' => 'female', 'n' => '3k'], 'de-DE', 'Sie hat 3k Dateien'],
+            'selectordinal, numeric'         => ['{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}', ['n' => '2'], 'en', '2nd'],
+            'selectordinal, text'            => ['{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}', ['n' => 'top'], 'en', 'topth'],
+            'quoted brace in the branch'     => ["{n, plural, one {# it'{'em} other {# it'{'ems}}", ['n' => '5k'], 'en', '5k it{ems'],
+            'typed and plain'                => ['{n, plural, one {# download} other {# downloads}}, {n}', ['n' => '5k'], 'en', '5k downloads, 5k'],
+            'positional'                     => ['{0, plural, one {# download} other {# downloads}}', ['5k'], 'en', '5k downloads'],
+            'RLM beside the name'            => ["{n\u{200F}, plural, one {# download} other {# downloads}}", ['n' => '5k'], 'en', '5k downloads'],
+            'text that looks like ICU'       => [$downloads, ['n' => "{x} #'"], 'en', "{x} #' downloads"],
+            'number given text'              => ['{n, number} downloads', ['n' => '2k'], 'en', '2k downloads'],
+            'number with a style given text' => ['{n, number, integer} downloads', ['n' => '2k'], 'en', '2k downloads'],
+            'number given a numeric string'  => ['{n, number} downloads', ['n' => '2000'], 'en', '2,000 downloads'],
+            'beside a missing argument'      => ['{who} has {n, plural, one {# download} other {# downloads}}', ['n' => '5k'], 'en', '{who} has 5k downloads'],
+            'with plain numbers'             => [$downloads, ['n' => '5k'], 'en', '5k downloads', true],
+            'a NUL after a number is text'   => [$downloads, ['n' => "1\0"], 'en', "1\0 downloads"],
+            'a form feed after a number'     => [$downloads, ['n' => "1\f"], 'en', "1\f download"],
+            'beside a # printing zero'       => ['{n, plural, one {# a} other {# b}} {z, plural, other {#}}', ['n' => 'abc', 'z' => '0'], 'en', 'abc b 0'],
+            'beside a plain-digit zero'      => ['{n, plural, one {# a} other {# b}} {z, number}', ['n' => 'abc', 'z' => 0], 'en', 'abc b 0', true],
+        ];
+    }
+
+    /**
+     * The argument a text plural counts on is never shared with a `#` or a
+     * number printing "0", which intl would refuse as one argument of two types.
+     */
+    public function testATextPluralsCountIsNeverSharedWithAZeroPrintedBesideIt()
+    {
+        $this->requireIntl();
+
+        $logger = new RecordingLogger();
+        $interpolator = new Interpolator($logger);
+        $pattern = "'{'{n, plural, one {# a} other {# b}}'}' {z, plural, other {#}}";
+
+        // Positive control: the same pattern with a number counts and formats.
+        $this->assertSame('{2 b} 0', $interpolator->interpolate($pattern, ['n' => 2, 'z' => '0'], 'en'));
+        $this->assertSame('{abc b} 0', $interpolator->interpolate($pattern, ['n' => 'abc', 'z' => '0'], 'en'));
+        $this->assertSame('{abc b} 0', $interpolator->interpolate($pattern, ['n' => 'abc', 'z' => 0], 'en', true), 'with plain numbers');
+        $warnings = array_filter($logger->records, function ($record) {
+            return $record[0] !== 'debug';
+        });
+        $this->assertSame([], array_values($warnings), 'intl formatted it: no formatter failure');
+    }
+
+    /**
+     * A developer is told, once per phrase and at debug level, to pass a count
+     * as a number; never for a number or a numeric string.
+     */
+    public function testTextWithNoNumberInAPluralIsNotedOnceAtDebug()
+    {
+        $this->requireIntl();
+
+        $logger = new RecordingLogger();
+        $interpolator = new Interpolator($logger);
+        $template = '{n, plural, one {# subscriber} other {# subscribers}}';
+
+        for ($run = 0; $run < 3; $run++) {
+            $this->assertSame('12k subscribers', $interpolator->interpolate($template, ['n' => '12k'], 'en'));
+        }
+
+        $this->assertCount(1, $logger->records, 'once per phrase and locale');
+        list($level, $message, $context) = $logger->records[0];
+        $this->assertSame('debug', $level);
+        $this->assertSame(['n'], $context['arguments']);
+        $this->assertStringContainsString('as a number', $message);
+        $this->assertSame($template, $context['phrase'], 'the phrase as written, not the rewritten pattern');
+
+        // Phrases whose rewrite looks alike are noted each on their own.
+        $interpolator->interpolate('{n, plural, =1 {# subscriber} other {# subscribers}}', ['n' => '12k'], 'en');
+        $this->assertCount(2, $logger->records, 'another phrase, its own notice');
+
+        $quiet = new RecordingLogger();
+        $other = new Interpolator($quiet);
+        $this->assertSame('12,000 subscribers', $other->interpolate($template, ['n' => 12000], 'en'));
+        $this->assertSame('12000 subscribers', $other->interpolate($template, ['n' => '12000'], 'en'));
+        $this->assertSame([], $quiet->records, 'a number and a numeric string are counts');
+    }
 }
